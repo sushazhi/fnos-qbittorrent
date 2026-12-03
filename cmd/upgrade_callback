@@ -46,6 +46,7 @@ fi
 # 设置可执行权限
 echo "[1/3] 设置可执行权限..."
 chmod +x "$BIN_DIR/qbittorrent-nox" 2>/dev/null || true
+chmod +x "$BIN_DIR/qbittorrent-gateway" 2>/dev/null || true
 chmod +x "$MAIN_SCRIPT" 2>/dev/null || true
 
 # 验证二进制文件
@@ -54,6 +55,12 @@ if [ -x "$BIN_DIR/qbittorrent-nox" ]; then
     echo "qbittorrent-nox 已找到且可执行"
 else
     echo "错误：未找到可执行文件 qbittorrent-nox，路径：$BIN_DIR" > "$TRIM_TEMP_LOGFILE"
+    exit 1
+fi
+if [ -x "$BIN_DIR/qbittorrent-gateway" ]; then
+    echo "qbittorrent-gateway 已找到且可执行"
+else
+    echo "错误：未找到可执行文件 qbittorrent-gateway，路径：$BIN_DIR" > "$TRIM_TEMP_LOGFILE"
     exit 1
 fi
 
@@ -118,11 +125,11 @@ echo "检查配置文件..."
 
 if [ -f "$CONFIG_FILE" ]; then
     echo "使用现有配置: $CONFIG_FILE"
+    # 现有配置只同步 VueTorrent 根目录，保留用户的监听地址与本地认证设置；
+    # 0.0.0.0/false 仅用于下方缺少配置时的默认配置。
     TMP_UP=$(mktemp)
     awk -v root="${TRIM_APPDEST}/ui/vuetorrent" '
         /^WebUI\\RootFolder=/ { print "WebUI\\RootFolder=" root; next; }
-        /^WebUI\\Address=/ { print "WebUI\\Address=0.0.0.0"; next; }
-        /^WebUI\\LocalHostAuth=/ { print "WebUI\\LocalHostAuth=false"; next; }
         { print }
     ' "$CONFIG_FILE" > "$TMP_UP"
     mv "$TMP_UP" "$CONFIG_FILE"
@@ -139,8 +146,8 @@ else
         # 随机内部凭证（SSO 网关免密，绝不使用公开默认密码）
         UPGRADE_PASS_HASH=''
         UPGRADE_RANDOM_PASS=$(head -c 24 /dev/urandom 2>/dev/null | base64 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 24)
-        if [ -n "$UPGRADE_RANDOM_PASS" ] && [ -f "$BIN_DIR/qbt_password.py" ]; then
-            UPGRADE_PASS_HASH=$(echo "$UPGRADE_RANDOM_PASS" | python3 "$BIN_DIR/qbt_password.py" 2>/dev/null || echo "")
+        if [ -n "$UPGRADE_RANDOM_PASS" ] && [ -x "$BIN_DIR/qbittorrent-gateway" ]; then
+            UPGRADE_PASS_HASH=$(printf '%s' "$UPGRADE_RANDOM_PASS" | "$BIN_DIR/qbittorrent-gateway" password-hash 2>/dev/null || echo "")
         fi
         if [ -z "$UPGRADE_PASS_HASH" ]; then
             echo "错误：无法生成 qBittorrent 内部凭证" > "$TRIM_TEMP_LOGFILE"
@@ -170,8 +177,8 @@ EOF
         mkdir -p "$CONFIG_DIR"
         UPGRADE_PASS_HASH=''
         UPGRADE_RANDOM_PASS=$(head -c 24 /dev/urandom 2>/dev/null | base64 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 24)
-        if [ -n "$UPGRADE_RANDOM_PASS" ] && [ -f "$BIN_DIR/qbt_password.py" ]; then
-            UPGRADE_PASS_HASH=$(echo "$UPGRADE_RANDOM_PASS" | python3 "$BIN_DIR/qbt_password.py" 2>/dev/null || echo "")
+        if [ -n "$UPGRADE_RANDOM_PASS" ] && [ -x "$BIN_DIR/qbittorrent-gateway" ]; then
+            UPGRADE_PASS_HASH=$(printf '%s' "$UPGRADE_RANDOM_PASS" | "$BIN_DIR/qbittorrent-gateway" password-hash 2>/dev/null || echo "")
         fi
         if [ -z "$UPGRADE_PASS_HASH" ]; then
             echo "错误：无法生成 qBittorrent 内部凭证" > "$TRIM_TEMP_LOGFILE"

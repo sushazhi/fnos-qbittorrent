@@ -32,6 +32,39 @@ case "$(cat "$STUB_DIR/mode" 2>/dev/null)" in
 esac
 """
 
+GATEWAY_STUB = """#!/usr/bin/env python3
+import errno
+import os
+import signal
+import socket
+import sys
+import time
+
+if len(sys.argv) > 1 and sys.argv[1] == "probe-port":
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        sock.bind((sys.argv[2], int(sys.argv[3])))
+    except OSError as exc:
+        sys.exit(1 if exc.errno == errno.EADDRINUSE else 2)
+    finally:
+        sock.close()
+    sys.exit(0)
+
+if len(sys.argv) > 1 and sys.argv[1] == "run":
+    path = sys.argv[2]
+    try:
+        os.unlink(path)
+    except FileNotFoundError:
+        pass
+    server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    server.bind(path)
+    server.listen(1)
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(0))
+    while True:
+        time.sleep(1)
+"""
+
 CONFIG = """[BitTorrent]
 Session\\DefaultSavePath={tmp}/downloads/
 
@@ -74,6 +107,11 @@ class Sandbox:
         with open(stub, "w", encoding="utf-8") as f:
             f.write(STUB)
         os.chmod(stub, os.stat(stub).st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
+
+        gateway = os.path.join(self.appdest, "bin", "qbittorrent-gateway")
+        with open(gateway, "w", encoding="utf-8") as f:
+            f.write(GATEWAY_STUB)
+        os.chmod(gateway, os.stat(gateway).st_mode | stat.S_IEXEC | stat.S_IXGRP | stat.S_IXOTH)
 
         with open(os.path.join(self.stub_dir, "mode"), "w", encoding="utf-8") as f:
             f.write(mode)
@@ -120,8 +158,12 @@ class Sandbox:
             return 0
 
     def stop_stub(self):
-        pid = self.running_pid()
-        if pid:
+        for name in ("qbittorrent.pid", "qbittorrent-proxy.pid"):
+            pid_file = os.path.join(self.pkgtmp, name)
+            try:
+                pid = int(self.read(pid_file).strip())
+            except (ValueError, OSError):
+                continue
             try:
                 os.kill(pid, 15)
             except OSError:

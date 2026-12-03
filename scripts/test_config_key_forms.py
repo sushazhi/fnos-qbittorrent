@@ -10,12 +10,12 @@
 
 本测试覆盖：
   A. cmd/install_callback 的配置合并 awk（端口保留、键写进正确的段）
-  B. app/bin/gateway-proxy.py 的端口/API Key/UI 解析
-  C. app/bin/mcp-server.py 的 API Key 解析
+
+Rust 网关与 MCP 的配置解析由 gateway/src/qbt_config.rs 和 gateway/src/mcp.rs
+的单元测试覆盖。
 
 运行：python3 scripts/test_config_key_forms.py
 """
-import importlib.util
 import os
 import re
 import subprocess
@@ -57,18 +57,6 @@ def check(name, ok, detail=""):
     if not ok:
         FAILURES.append(name)
 
-
-def load_module(name, path, argv=None):
-    old_argv = sys.argv
-    if argv is not None:
-        sys.argv = argv
-    try:
-        spec = importlib.util.spec_from_file_location(name, path)
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
-        return mod
-    finally:
-        sys.argv = old_argv
 
 
 # ---------------------------------------------------------------------------
@@ -140,58 +128,11 @@ def test_install_merge():
     check("A4 端口只保留一条", len(re.findall(r'^Port=\d+$', out4, re.M)) == 1, out4)
 
 
-# ---------------------------------------------------------------------------
-# B/C. 代理与 MCP 的配置解析
-# ---------------------------------------------------------------------------
-def test_proxy_parsers():
-    proxy = load_module(
-        "gp_under_test",
-        os.path.join(REPO, "app", "bin", "gateway-proxy.py"),
-        argv=["gateway-proxy.py", "/tmp/qbt-test.sock", "127.0.0.1", "8080", "/tmp/qbt-test.conf"],
-    )
-
-    check("B1 规范写法解析端口", proxy.parse_config_port(CANONICAL) == 9090,
-          proxy.parse_config_port(CANONICAL))
-    check("B1 历史写法解析端口", proxy.parse_config_port(LEGACY) == 9090,
-          proxy.parse_config_port(LEGACY))
-    check("B1 无端口时返回 None", proxy.parse_config_port("[Preferences]\nA=1\n") is None,
-          proxy.parse_config_port("[Preferences]\nA=1\n"))
-    check("B1 越界端口不采信",
-          proxy.parse_config_port("[WebUI]\nPort=70000\n") is None,
-          proxy.parse_config_port("[WebUI]\nPort=70000\n"))
-
-    check("B2 规范写法解析 API Key", proxy.parse_config_api_key(CANONICAL) == "qbt_canonical_key",
-          proxy.parse_config_api_key(CANONICAL))
-    check("B2 历史写法解析 API Key", proxy.parse_config_api_key(LEGACY) == "qbt_legacy_key",
-          proxy.parse_config_api_key(LEGACY))
-
-    alt, root = proxy.parse_config_ui(CANONICAL)
-    check("B3 规范写法解析 UI 开关", alt == "true" and root == "/ui/vuetorrent", (alt, root))
-    alt2, root2 = proxy.parse_config_ui(LEGACY)
-    check("B3 历史写法解析 UI 开关", alt2 == "true" and root2 == "/ui/vuetorrent", (alt2, root2))
-
-    # 真机配置（存在则一并验证）
-    live = "/vol1/@appdata/qbittorrent/qBittorrent/config/qBittorrent.conf"
-    if os.path.exists(live):
-        txt = open(live, encoding="utf-8", errors="replace").read()
-        port = proxy.parse_config_port(txt)
-        key = proxy.parse_config_api_key(txt)
-        check("B4 真机配置能解析出端口", bool(port), port)
-        check("B4 真机配置能解析出 API Key", bool(key), repr(key))
-
-
-def test_mcp_parser():
-    mcp = load_module("mcp_under_test", os.path.join(REPO, "app", "bin", "mcp-server.py"))
-    check("C1 规范写法解析 API Key", mcp.parse_config_api_key(CANONICAL) == "qbt_canonical_key",
-          mcp.parse_config_api_key(CANONICAL))
-    check("C1 历史写法解析 API Key", mcp.parse_config_api_key(LEGACY) == "qbt_legacy_key",
-          mcp.parse_config_api_key(LEGACY))
-
 
 def main():
     print("qBittorrent.conf 键名写法兼容性回归测试")
     print("=" * 62)
-    for fn in (test_install_merge, test_proxy_parsers, test_mcp_parser):
+    for fn in (test_install_merge,):
         print(fn.__name__ + "  " + (fn.__doc__ or "").strip())
         fn()
     print("=" * 62)

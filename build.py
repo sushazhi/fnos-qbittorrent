@@ -3,13 +3,13 @@
 build.py - 统一的 fnOS 应用打包脚本（跨平台，替代 build.ps1 / build.sh）
 
 用法:
-    python build.py [--version 5.2.3.2] [--arch arm64|amd64] [--force]
+    python build.py [--version 5.3.1.0] [--arch arm64|amd64] [--gateway-binary PATH] [--force]
 
 特性:
-    - 自动检测操作系统 (Windows/Linux)，选择对应的 fnpack 构建工具
-    - 参数与 build.ps1 / build.sh 兼容
-    - 复用 .local-build 缓存，避免重复下载
-    - 下载产物按类型校验（ELF 魔数 + 架构 / zip CRC / 可选 sha256），校验不过即构建失败
+    - 从 upstream-versions.json 固定 qBittorrent/libtorrent/VueTorrent/fnpack 版本与 SHA256
+    - 复用 .local-build 缓存，避免重复下载；缓存命中同样校验 SHA256
+    - 下载产物按类型校验（ELF 魔数 + 架构 + 静态链接 / zip CRC / sha256）
+    - 复制预编译 Rust 网关与 app/ui/gateway 资源，运行时包内不含 Python 文件
     - 使用内置 zipfile 解压，无需外部 unzip
 """
 import argparse
@@ -31,11 +31,11 @@ import zipfile
 PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 BUILD_DIR = os.path.join(PROJECT_DIR, ".local-build")
 MANIFEST_FILE = os.path.join(PROJECT_DIR, "manifest")
+UPSTREAM_VERSIONS_FILE = os.path.join(PROJECT_DIR, "upstream-versions.json")
 VERSION_FILE = os.path.join(BUILD_DIR, "versions.json")
 
-# 架构检测：arm64 的 fnpack 在 Linux 上叫 arm
-FNPACK_BASE = "https://static2.fnnas.com/fnpack/fnpack-1.2.3"
-FNPACK_VER = "1.2.3"  # 用于版本缓存判断，需与 FNPACK_BASE 中的版本一致
+# fnpack 版本来自 upstream-versions.json；构建工具按开发机平台选择。
+FNPACK_BASE = "https://static2.fnnas.com/fnpack/fnpack"
 
 # GitHub 下载加速源（按顺序尝试，直连放在最后兜底）
 #
@@ -55,29 +55,12 @@ GITHUB_PROXIES = [
     "https://ghproxy.imciel.com/",
 ]
 
-QBT_API = "https://api.github.com/repos/userdocs/qbittorrent-nox-static/releases"
-VUE_API = "https://api.github.com/repos/VueTorrent/VueTorrent/releases/latest"
-
 # ---------------------------------------------------------------------------
 # 下载校验
 #
-# 为什么要有：这里的二进制/压缩包全部经 gh-proxy 等第三方代理下载，代理失败时
-# 常返回 200 + HTML 错误页或空内容。以前只判「读到的内容非空」就写盘、写
-# versions.json 并打进 fpk，等于把一页 HTML 当成 qbittorrent-nox 发布出去。
-# 现在改为「先写临时文件 -> 按类型校验 -> 通过才原子替换到正式位置并记版本」，
-# 校验不通过一律不落盘、不写 versions.json，并让本次构建失败（fail closed）。
-#
-# 可选的内容哈希：环境变量 QBT_NOX_SHA256 / VUETORRENT_SHA256 / FNPACK_SHA256
-# （qBittorrent-nox 另有按架构的 QBT_NOX_SHA256_ARM64 / QBT_NOX_SHA256_AMD64，
-# 因为两个架构的二进制不同，一个哈希覆盖不了）。给了哈希就必须一致，
-# 否则立即失败——这是唯一能防住「代理换了一份合法但错误的二进制」的手段，
-# 魔数校验做不到。
+# 二进制/压缩包经代理下载时可能返回 200 + HTML 错误页。所有下载先写临时文件，
+# 按类型和 upstream-versions.json 中的 SHA256 校验通过后才原子替换并记缓存。
 # ---------------------------------------------------------------------------
-QBT_NOX_SHA256 = os.environ.get("QBT_NOX_SHA256", "").strip().lower()
-QBT_NOX_SHA256_ARM64 = os.environ.get("QBT_NOX_SHA256_ARM64", "").strip().lower()
-QBT_NOX_SHA256_AMD64 = os.environ.get("QBT_NOX_SHA256_AMD64", "").strip().lower()
-VUETORRENT_SHA256 = os.environ.get("VUETORRENT_SHA256", "").strip().lower()
-FNPACK_SHA256 = os.environ.get("FNPACK_SHA256", "").strip().lower()
 
 # ELF e_machine 取值（见 elf.h）：EM_AARCH64=183，EM_X86_64=62
 ELF_MACHINE = {"arm64": 183, "amd64": 62}
@@ -120,22 +103,39 @@ def get_platform_arch():
     return "amd64"
 
 
-def get_fnpack_url(arch):
-    """根据平台和架构返回 fnpack 下载地址，覆盖 Windows/Linux/macOS。
-
-    - 构建工具 fnpack 必须用【当前开发机】的平台，而非目标应用平台
-    - 因此这里用 get_platform() + get_platform_arch() 自动检测开发机
-    """
-    plat = get_platform()
-    if plat == "windows":
+def get_fnpack_url(lock):
+    """fnpack 必须匹配开发机平台；arm64 Linux 的官方文件名为 linux-arm。"""
+    fnpack_arch = get_platform_arch()
+    if get_platform() == "windows":
         fnpack_arch = "amd64"
-    elif plat == "darwin":
-        # macOS Apple Silicon 用 arm64，Intel 用 amd64
-        fnpack_arch = get_platform_arch()
-    else:  # linux
-        # Linux arm64 官方文件名为 linux-arm
-        fnpack_arch = "arm" if get_platform_arch() == "arm64" else "amd64"
-    return f"{FNPACK_BASE}-{plat}-{fnpack_arch}"
+    elif get_platform() == "linux" and fnpack_arch == "arm64":
+        fnpack_arch = "arm"
+    return f"{FNPACK_BASE}-{lock['fnpack']['version']}-{get_platform()}-{fnpack_arch}"
+
+
+def load_upstream_versions():
+    try:
+        with open(UPSTREAM_VERSIONS_FILE, "r", encoding="utf-8") as f:
+            lock = json.load(f)
+        qbt = lock["qbittorrent"]
+        vue = lock["vuetorrent"]
+        fnpack = lock["fnpack"]
+        for key in ("version", "libtorrent", "release_tag", "sha256"):
+            if key not in qbt:
+                raise ValueError("qbittorrent 缺少 %s" % key)
+        for key in ("version", "sha256"):
+            if key not in vue or key not in fnpack:
+                raise ValueError("vuetorrent/fnpack 缺少版本或哈希")
+        if not isinstance(qbt["sha256"], dict) or not isinstance(fnpack["sha256"], dict):
+            raise ValueError("sha256 必须是按架构/平台索引的对象")
+        hashes = list(qbt["sha256"].values()) + list(fnpack["sha256"].values()) + [vue["sha256"]]
+        for value in hashes:
+            if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{64}", value.lower()):
+                raise ValueError("SHA256 必须为 64 位十六进制字符串")
+        return lock
+    except (OSError, KeyError, TypeError, ValueError) as exc:
+        log("ERROR: 无法读取版本锁 %s: %s" % (UPSTREAM_VERSIONS_FILE, exc), "red")
+        sys.exit(1)
 
 
 def load_versions():
@@ -160,10 +160,12 @@ def version_match(component, expected):
     return load_versions().get(component) == expected
 
 
-def qbt_sha256_for(arch):
-    """qBittorrent-nox 按架构取哈希：arm64/amd64 的二进制不同，共用一个哈希没意义。"""
-    per_arch = QBT_NOX_SHA256_ARM64 if arch == "arm64" else QBT_NOX_SHA256_AMD64
-    return per_arch or QBT_NOX_SHA256
+def qbt_sha256_for(arch, lock):
+    try:
+        return lock["qbittorrent"]["sha256"][arch].lower()
+    except KeyError:
+        log("ERROR: 版本锁缺少 qBittorrent %s SHA256" % arch, "red")
+        sys.exit(1)
 
 
 def sha256_of(path):
@@ -204,6 +206,46 @@ def _verify_elf(path, expect_arch=None):
         if e_machine != want:
             return (f"ELF 架构不匹配：e_machine={e_machine}，"
                     f"期望 {expect_arch}（e_machine={want}）")
+    return None
+
+
+def _verify_static_elf(path):
+    """校验 64 位 ELF 无 PT_INTERP、无 DT_NEEDED（兼容静态 PIE）。"""
+    with open(path, "rb") as f:
+        head = f.read(64)
+        if len(head) < 64 or head[:4] != b"\x7fELF" or head[4] != 2:
+            return "不是 64 位 ELF 文件"
+        endian = "little" if head[5] == 1 else "big"
+        if head[5] not in (1, 2):
+            return "ELF 字节序字段非法"
+        phoff = int.from_bytes(head[32:40], endian)
+        phentsize = int.from_bytes(head[54:56], endian)
+        phnum = int.from_bytes(head[56:58], endian)
+        if phentsize < 56 or phnum == 0 or phnum > 1024:
+            return "ELF 程序头结构非法"
+        dynamic = []
+        for index in range(phnum):
+            f.seek(phoff + index * phentsize)
+            ph = f.read(56)
+            if len(ph) != 56:
+                return "ELF 程序头被截断"
+            p_type = int.from_bytes(ph[0:4], endian)
+            if p_type == 3:  # PT_INTERP
+                return "ELF 含 PT_INTERP，不是静态链接文件"
+            if p_type == 2:  # PT_DYNAMIC
+                dynamic.append((int.from_bytes(ph[8:16], endian),
+                                int.from_bytes(ph[32:40], endian)))
+        for offset, size in dynamic:
+            for pos in range(offset, offset + size, 16):
+                f.seek(pos)
+                entry = f.read(16)
+                if len(entry) != 16:
+                    return "ELF dynamic 段被截断"
+                tag = int.from_bytes(entry[0:8], endian)
+                if tag == 0:  # DT_NULL
+                    break
+                if tag == 1:  # DT_NEEDED
+                    return "ELF 含 DT_NEEDED，不是静态链接文件"
     return None
 
 
@@ -268,6 +310,9 @@ def verify_file(path, kind, expect_arch=None, expect_sha256=""):
         got = sha256_of(path)
         if got != expect_sha256.strip().lower():
             return f"sha256 不匹配：期望 {expect_sha256}，实际 {got}"
+    if kind == "static_elf":
+        err = _verify_elf(path, expect_arch)
+        return err or _verify_static_elf(path)
     verifier = _VERIFIERS.get(kind)
     if verifier is None:
         return None
@@ -350,7 +395,7 @@ def download(url, out_file, description, component, version, force, use_proxy=Tr
                 continue
             with open(tmp_file, "wb") as f:
                 f.write(data)
-            if kind == "elf" and os.name == "posix":
+            if kind in ("elf", "static_elf") and os.name == "posix":
                 # 探测 --version 需要可执行位；也顺带满足「下载后可执行」
                 os.chmod(tmp_file, 0o755)
             err = verify_file(tmp_file, kind, expect_arch, expect_sha256)
@@ -517,12 +562,26 @@ def main():
     parser.add_argument("--version", "-v", default="", help="打包版本号（默认读 manifest）")
     parser.add_argument("--arch", "-a", default="arm64", choices=["arm64", "amd64"], help="目标架构")
     parser.add_argument("--force", "-f", action="store_true", help="强制重新下载所有依赖")
+    parser.add_argument("--gateway-binary", default="",
+                        help="预编译 Rust qbittorrent-gateway 路径（运行包必需）")
     args = parser.parse_args()
 
     arch = args.arch
     force = args.force
+    lock = load_upstream_versions()
+    gateway_binary = os.path.abspath(args.gateway_binary) if args.gateway_binary else ""
+    if not gateway_binary:
+        log("ERROR: 必须通过 --gateway-binary 提供预编译 Rust 网关（运行包不再包含 Python）", "red")
+        sys.exit(1)
+    if not os.path.isfile(gateway_binary):
+        log("ERROR: Rust 网关不存在: %s" % gateway_binary, "red")
+        sys.exit(1)
+    gateway_err = verify_file(gateway_binary, "static_elf", arch)
+    if gateway_err:
+        log("ERROR: Rust 网关校验失败: %s" % gateway_err, "red")
+        sys.exit(1)
 
-    # 版本号：命令行优先，否则读 manifest
+    # 版本号：命令行优先，否则读 manifest；qBittorrent 版本必须与版本锁一致。
     app_version = args.version.strip()
     if not app_version:
         app_version = read_manifest_version()
@@ -536,55 +595,20 @@ def main():
     log(f"Target architecture: {arch}", "cyan")
     log(f"Platform: {get_platform()}", "cyan")
 
-    # qBittorrent-nox 版本 = 应用版本前 3 段
-    qbt_ver = ".".join(app_version.split(".")[:3])
-    log(f"qBittorrent-nox version: {qbt_ver}", "cyan")
-
-    # 获取最新 qBittorrent-nox release tag（匹配 qbt_ver）
-    qbt_tag = ""
-    try:
-        log("Fetching latest qBittorrent-nox release...", "cyan")
-        req = urllib.request.Request(QBT_API, headers={"User-Agent": "build.py"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            releases = json.loads(resp.read().decode())
-        pattern = f"^release-{qbt_ver}_v"
-        for rel in releases:
-            tag = rel.get("tag_name", "")
-            if tag.startswith(pattern) or tag.startswith(f"release-{qbt_ver}_"):
-                qbt_tag = tag
-                break
-    except Exception as e:
-        log(f"  (网络获取 release 失败，尝试缓存: {e})", "yellow")
-
-    # 回退到缓存
-    cached_qbt = load_versions().get(f"qbittorrent-nox_{arch}")
-    if not qbt_tag and cached_qbt:
-        qbt_tag = cached_qbt
-        log(f"  Fallback to cached qBittorrent-nox: {qbt_tag}", "yellow")
-    if not qbt_tag:
-        log(f"ERROR: 未找到 qBittorrent-nox release for {qbt_ver}", "red")
+    qbt_ver = lock["qbittorrent"]["version"]
+    manifest_qbt = ".".join(app_version.split(".")[:3])
+    if manifest_qbt != qbt_ver:
+        log("ERROR: 打包版本 %s 与版本锁 qBittorrent %s 不一致" % (app_version, qbt_ver), "red")
         sys.exit(1)
-    log(f"  -> qBittorrent-nox release: {qbt_tag}", "cyan")
-
-    # 获取 VueTorrent 最新版本（不锁定版本；旧内核兼容问题由 gateway-proxy.py
-    # 注入的"内核兼容性检测"脚本兜底：内核过旧时显示提示而非静默空白）
-    vue_ver = ""
-    try:
-        log("Fetching latest VueTorrent version...", "cyan")
-        req = urllib.request.Request(VUE_API, headers={"User-Agent": "build.py"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            rel = json.loads(resp.read().decode())
-        vue_ver = rel.get("tag_name", "").lstrip("v")
-    except Exception as e:
-        log(f"  (网络获取 VueTorrent 失败，尝试缓存: {e})", "yellow")
-    if not vue_ver:
-        vue_ver = load_versions().get("vuetorrent", "")
-        if vue_ver:
-            log(f"  Fallback to cached VueTorrent: {vue_ver}", "yellow")
-    if not vue_ver:
-        log("ERROR: 无法获取 VueTorrent 版本", "red")
+    qbt_tag = lock["qbittorrent"]["release_tag"]
+    expected_tag = "release-%s_v%s" % (qbt_ver, lock["qbittorrent"]["libtorrent"])
+    if qbt_tag != expected_tag:
+        log("ERROR: 版本锁 release_tag %s 与版本 %s 不匹配" % (qbt_tag, expected_tag), "red")
         sys.exit(1)
-    log(f"  -> VueTorrent version: {vue_ver}", "cyan")
+    vue_ver = lock["vuetorrent"]["version"]
+    fnpack_ver = lock["fnpack"]["version"]
+    log(f"Pinned qBittorrent {qbt_ver} / libtorrent {lock['qbittorrent']['libtorrent']} ({qbt_tag})", "cyan")
+    log(f"Pinned VueTorrent {vue_ver} / fnpack {fnpack_ver}", "cyan")
 
     log("========================================", "cyan")
     log(f"  fnOS Application - Local Build", "cyan")
@@ -615,7 +639,7 @@ def main():
         p = os.path.join(PROJECT_DIR, lic)
         if os.path.exists(p):
             shutil.copy2(p, BUILD_DIR)
-    for ui_sub in ["config", "images", "index.html"]:
+    for ui_sub in ["config", "gateway", "images", "index.html"]:
         p = os.path.join(PROJECT_DIR, "app", "ui", ui_sub)
         if os.path.exists(p):
             copy_tree(p, os.path.join(BUILD_DIR, "app", "ui", ui_sub))
@@ -629,8 +653,8 @@ def main():
     qbt_url = f"https://github.com/userdocs/qbittorrent-nox-static/releases/download/{qbt_tag}/{binary_arch}-qbittorrent-nox"
     if not download(qbt_url, daemon_cache, f"qBittorrent-nox {qbt_tag} ({binary_arch})",
                     f"qbittorrent-nox_{arch}", qbt_tag, force,
-                    kind="elf", expect_arch=arch,
-                    expect_sha256=qbt_sha256_for(arch), probe_version=qbt_ver):
+                    kind="static_elf", expect_arch=arch,
+                    expect_sha256=qbt_sha256_for(arch, lock), probe_version=qbt_ver):
         log("  ERROR: qBittorrent-nox 下载/校验失败，构建中止"
             "（不写缓存、不写 versions.json）", "red")
         sys.exit(1)
@@ -639,11 +663,17 @@ def main():
         # copy2 保留缓存文件的权限，这里再显式兜一次，避免缓存来自旧脚本时没有执行位
         os.chmod(daemon_target, 0o755)
 
-    # 复制 Python 脚本
-    for script in ["gateway-proxy.py", "qbt_password.py", "mcp-server.py"]:
-        p = os.path.join(PROJECT_DIR, "app", "bin", script)
-        if os.path.exists(p):
-            shutil.copy2(p, os.path.join(BUILD_DIR, "app", "bin", script))
+    # Rust 网关是唯一运行时服务；不再复制任何 Python 脚本。
+    gateway_target = os.path.join(BUILD_DIR, "app", "bin", "qbittorrent-gateway")
+    shutil.copy2(gateway_binary, gateway_target)
+    os.chmod(gateway_target, 0o755)
+    for root, _dirs, files in os.walk(BUILD_DIR):
+        python_files = [name for name in files if name.lower().endswith(".py")]
+        if python_files:
+            log("ERROR: 运行包目录发现 Python 文件: %s (%s)"
+                % (root, ", ".join(python_files)), "red")
+            sys.exit(1)
+    log("  Rust gateway ready; runtime contains no Python files", "green")
 
     # [4/5] VueTorrent
     log("[4/5] Preparing VueTorrent WebUI...", "yellow")
@@ -655,7 +685,7 @@ def main():
     else:
         vue_url = f"https://github.com/VueTorrent/VueTorrent/releases/download/v{vue_ver}/vuetorrent.zip"
         if not download(vue_url, vue_cache, f"VueTorrent {vue_ver}", "vuetorrent", vue_ver, force,
-                        kind="zip", expect_sha256=VUETORRENT_SHA256):
+                        kind="zip", expect_sha256=lock["vuetorrent"]["sha256"].lower()):
             log("  ERROR: VueTorrent 压缩包下载/校验失败（可能是代理返回的错误页），构建中止", "red")
             sys.exit(1)
         log("  Extracting VueTorrent...", "gray")
@@ -688,15 +718,21 @@ def main():
 
     # [5/5] 构建 fpk
     log("[5/5] Building package...", "yellow")
-    fnpack_url = get_fnpack_url(arch)
+    fnpack_url = get_fnpack_url(lock)
     fnpack_name = fnpack_url.rsplit("/", 1)[-1]
+    fnpack_key = fnpack_name[len("fnpack-%s-" % fnpack_ver):]
+    try:
+        fnpack_sha256 = lock["fnpack"]["sha256"][fnpack_key].lower()
+    except KeyError:
+        log("ERROR: 版本锁缺少 fnpack %s SHA256" % fnpack_key, "red")
+        sys.exit(1)
     fnpack_path = os.path.join(BUILD_DIR, fnpack_name)
     # 缓存判定和校验统一交给 download()：以前这里单独判「文件存在且大小非零」，
     # 缓存里一个被代理写入的 HTML 文件能一路走到 fnpack build 才炸。
     # 注意 fnpack 不校验架构字节：Linux arm64 构建机用的官方包是 32 位 linux-arm，
     # e_machine 与构建机不同，只校验 ELF 魔数（+ 可选 sha256）。
-    if not download(fnpack_url, fnpack_path, "fnpack", "fnpack", FNPACK_VER, force,
-                    use_proxy=False, kind="elf", expect_sha256=FNPACK_SHA256):
+    if not download(fnpack_url, fnpack_path, "fnpack", "fnpack", fnpack_ver, force,
+                    use_proxy=False, kind="elf", expect_sha256=fnpack_sha256):
         log("  ERROR: fnpack 下载/校验失败，构建中止", "red")
         sys.exit(1)
 

@@ -43,7 +43,7 @@ function qbtApiFetch(url, options) {
     checkInterval: 24 * 60 * 60 * 1000
   };
 
-  const CACHE_KEY = 'qbittorrent-update-cache';
+  const CACHE_KEY = 'qbittorrent-update-cache-v2';
   const IGNORE_KEY = 'qbittorrent_ignore_version';
   const CLOSE_TIME_KEY = 'qbittorrent_update_close_time';
   const VERSION_KEY = 'qbittorrent-update-version';
@@ -134,19 +134,16 @@ function qbtApiFetch(url, options) {
   }
 
   function compareVersions(current, latest) {
-    const cur = (current || '').split('.').map(function(n) { return parseInt(n, 10) || 0; });
-    const lat = (latest || '').split('.').map(function(n) { return parseInt(n, 10) || 0; });
+    const cur = (current || '').replace(/^v/i, '').split('.').map(function(n) { return parseInt(n, 10) || 0; });
+    const lat = (latest || '').replace(/^v/i, '').split('.').map(function(n) { return parseInt(n, 10) || 0; });
+    const maxLen = Math.max(cur.length, lat.length);
 
-    const minLen = Math.min(cur.length, lat.length);
-    for (let i = 0; i < minLen; i++) {
-      const curNum = cur[i];
-      const latNum = lat[i];
+    for (let i = 0; i < maxLen; i++) {
+      const curNum = cur[i] || 0;
+      const latNum = lat[i] || 0;
       if (latNum > curNum) return 1;
       if (latNum < curNum) return -1;
     }
-
-    if (lat.length > cur.length) return 1;
-    if (cur.length > lat.length) return -1;
     return 0;
   }
 

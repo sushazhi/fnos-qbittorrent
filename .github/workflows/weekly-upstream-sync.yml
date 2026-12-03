@@ -1,0 +1,208 @@
+name: Weekly Upstream Sync
+
+# 每周一 UTC 00:00（北京时间 08:00）检查 qBittorrent 与 VueTorrent：
+# 有更新 -> 更新 manifest + upstream-versions.json -> 提交推送 -> tag -> 构建发布
+# 无更新 -> 不提交；若当前版本缺少远端 tag 或 Release，则自动补发（自愈）。
+
+on:
+  schedule:
+    - cron: '0 0 * * 1'
+  workflow_dispatch:
+    inputs:
+      force:
+        description: '忽略版本比较，强制产生一次更新（仅手动触发；会真实提交并发布）'
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: '只检查并改写 manifest/版本锁，不提交、不推送（用于测试）'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: weekly-upstream-sync
+  cancel-in-progress: false
+
+env:
+  SYNC_BRANCH: main
+
+jobs:
+  sync:
+    name: 'Check upstream & sync versions'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      actions: write
+
+    steps:
+    - name: Resolve dry_run input
+      id: options
+      run: |
+        set -euo pipefail
+        DRY_RUN=false
+        if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.dry_run }}" = "true" ]; then
+          DRY_RUN=true
+        fi
+        echo "dry_run=${DRY_RUN}" >> "$GITHUB_OUTPUT"
+
+    - name: Checkout repository
+      uses: actions/checkout@v7
+      with:
+        ref: ${{ env.SYNC_BRANCH }}
+        fetch-depth: 0
+
+    - name: Configure git identity
+      run: |
+        set -euo pipefail
+        git config user.name "github-actions[bot]"
+        git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+    - name: Check upstream versions and update lock
+      id: check
+      env:
+        GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -euo pipefail
+        FORCE_ARGS=()
+        if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.force }}" = "true" ]; then
+          FORCE_ARGS=(--force)
+        fi
+        python3 scripts/check_upstream.py \
+          --manifest manifest \
+          --versions-file upstream-versions.json \
+          --write \
+          --github-output "$GITHUB_OUTPUT" \
+          "${FORCE_ARGS[@]}"
+
+    # always() 保证检查失败时摘要仍有默认 output；后续发布步骤仍受 success() 约束。
+    - name: Resolve release version and publish status
+      id: release
+      if: always()
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -euo pipefail
+        {
+          echo "version="
+          echo "tag_missing=false"
+          echo "release_missing=false"
+          echo "should_publish=false"
+        } >> "$GITHUB_OUTPUT"
+
+        HAS_UPDATE="${{ steps.check.outputs.has_update }}"
+        if [ "${HAS_UPDATE}" = "true" ]; then
+          VERSION="${{ steps.check.outputs.new_version }}"
+        else
+          VERSION="${{ steps.check.outputs.current_version }}"
+        fi
+        echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+
+        TAG_MISSING=false
+        RELEASE_MISSING=false
+        SHOULD_PUBLISH=false
+        if [ -n "${VERSION}" ]; then
+          git fetch --tags --force origin
+          if ! git ls-remote --exit-code --tags origin "refs/tags/v${VERSION}" >/dev/null 2>&1; then
+            TAG_MISSING=true
+          fi
+          if ! gh release view "v${VERSION}" >/dev/null 2>&1; then
+            RELEASE_MISSING=true
+          fi
+          if [ "${HAS_UPDATE}" = "true" ]; then
+            SHOULD_PUBLISH=true
+            echo "有上游更新，目标版本 ${VERSION}"
+          elif [ "${TAG_MISSING}" = "true" ]; then
+            SHOULD_PUBLISH=true
+            echo "::warning::上游无更新，但远端缺少 tag v${VERSION}，执行补发"
+          elif [ "${RELEASE_MISSING}" = "true" ]; then
+            SHOULD_PUBLISH=true
+            echo "::warning::v${VERSION} 缺少 GitHub Release，执行补发"
+          else
+            echo "上游无更新且 v${VERSION} 已完整发布，跳过"
+          fi
+        else
+          echo "未取得 manifest 版本（检查步骤未成功），跳过"
+        fi
+        {
+          echo "tag_missing=${TAG_MISSING}"
+          echo "release_missing=${RELEASE_MISSING}"
+          echo "should_publish=${SHOULD_PUBLISH}"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Write job summary
+      if: always()
+      run: |
+        set -euo pipefail
+        {
+          echo "## 每周上游版本检查"
+          echo ""
+          echo "| 项目 | 值 |"
+          echo "| --- | --- |"
+          echo "| 当前版本 | \`${{ steps.check.outputs.current_version }}\` |"
+          echo "| 当前 VueTorrent | ${{ steps.check.outputs.current_vue }} |"
+          echo "| 上游 qBittorrent / libtorrent | ${{ steps.check.outputs.upstream_qbt }} / ${{ steps.check.outputs.upstream_libtorrent }} |"
+          echo "| 上游 VueTorrent | ${{ steps.check.outputs.upstream_vue }} |"
+          echo "| 上游 qBittorrent tag | \`${{ steps.check.outputs.upstream_tag }}\` |"
+          echo "| 是否有更新 | ${{ steps.check.outputs.has_update }} |"
+          echo "| 目标版本 | \`${{ steps.release.outputs.version }}\` |"
+          echo "| 是否执行发布 | ${{ steps.release.outputs.should_publish }} |"
+          echo ""
+          echo "原因：${{ steps.check.outputs.reason }}"
+        } >> "$GITHUB_STEP_SUMMARY"
+        if [ -n "${{ steps.check.outputs.warning }}" ]; then
+          echo "> Warning: ${{ steps.check.outputs.warning }}" >> "$GITHUB_STEP_SUMMARY"
+        fi
+
+    - name: Commit manifest and version lock
+      if: steps.check.outputs.has_update == 'true' && steps.options.outputs.dry_run == 'false'
+      run: |
+        set -euo pipefail
+        git add manifest upstream-versions.json
+        git diff --cached --quiet && { echo "没有需要提交的变更"; exit 0; }
+        git commit -m "chore: 同步上游版本 qbittorrent ${{ steps.check.outputs.upstream_qbt }} / libtorrent ${{ steps.check.outputs.upstream_libtorrent }} / VueTorrent ${{ steps.check.outputs.upstream_vue }}"
+        if ! git push origin "HEAD:${{ env.SYNC_BRANCH }}"; then
+          echo "::warning::直接推送失败，尝试 rebase 后重推"
+          git fetch origin "${{ env.SYNC_BRANCH }}"
+          git rebase "origin/${{ env.SYNC_BRANCH }}"
+          git push origin "HEAD:${{ env.SYNC_BRANCH }}"
+        fi
+        echo "已提交并推送 manifest 与 upstream-versions.json：${{ steps.check.outputs.new_version }}"
+
+    - name: Create and push release tag
+      if: steps.release.outputs.should_publish == 'true' && steps.options.outputs.dry_run == 'false'
+      run: |
+        set -euo pipefail
+        TAG="v${{ steps.release.outputs.version }}"
+        HAS_UPDATE="${{ steps.check.outputs.has_update }}"
+        if [ "${{ steps.release.outputs.tag_missing }}" = "false" ]; then
+          if [ "${HAS_UPDATE}" = "true" ]; then
+            REMOTE_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
+            HEAD_SHA="$(git rev-parse HEAD)"
+            if [ "${REMOTE_SHA}" != "${HEAD_SHA}" ]; then
+              echo "ERROR: 标签 ${TAG} 已存在但指向 ${REMOTE_SHA}，与当前提交 ${HEAD_SHA} 不一致"
+              exit 1
+            fi
+          fi
+          echo "标签 ${TAG} 已存在，跳过创建"
+        else
+          git tag -a "${TAG}" -m "Release ${TAG}"
+          git push origin "${TAG}"
+          echo "已创建并推送标签 ${TAG}"
+        fi
+
+    - name: Trigger Build and Release workflow
+      if: steps.release.outputs.should_publish == 'true' && steps.options.outputs.dry_run == 'false'
+      env:
+        GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      run: |
+        set -euo pipefail
+        TAG="v${{ steps.release.outputs.version }}"
+        # GITHUB_TOKEN 推送 tag 不会触发 push workflow，因此显式 dispatch。
+        # 新工作流从版本锁读取全部固定版本，无需再传 qbt_release_tag/vuetorrent_version。
+        gh workflow run build-and-release.yml --ref "${TAG}"
+        echo "已触发 Build and Release（ref=${TAG}）"

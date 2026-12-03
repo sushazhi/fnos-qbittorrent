@@ -1,0 +1,25 @@
+{
+  "qbittorrent": {
+    "version": "5.3.1",
+    "libtorrent": "2.1.3",
+    "release_tag": "release-5.3.1_v2.1.3",
+    "sha256": {
+      "amd64": "afbea1e33bf91e32492a63ed2b193c9c9354b8a96f2a43292b15822ab3c6ee46",
+      "arm64": "35ffb504f6a9de7ad16e44b6d808dbb9756cf812f8093d03f6fe4e64a1c0bef8"
+    }
+  },
+  "vuetorrent": {
+    "version": "2.37.0",
+    "sha256": "5244a29314a4befcc1ffb659e8b8b03f8c1a84b7a3d3f26a651bd6069b57a7ed"
+  },
+  "fnpack": {
+    "version": "1.2.3",
+    "sha256": {
+      "linux-amd64": "54b97fa7b70968c4d05c79840f5daeff508957d0bb2062fdb0376d00d9615c93",
+      "linux-arm": "775b2e15ac8ad8b98bbcc534e7a285b3a09074eb2ffc96aea4ed2a2dccc6ba03",
+      "windows-amd64": "d7af4bd716b009c58f5bcd931615f39db121e7d4b75dc759e575c4fb2879b6ee",
+      "darwin-amd64": "30a9f50a35e8d8d425b687881761478c3c778e9c0da3a1b59f298b666dd7a268",
+      "darwin-arm64": "d40cb00896cb2a5d211357d255750ed0cbe7f2d141df671c2b717afb4e74bf77"
+    }
+  }
+}

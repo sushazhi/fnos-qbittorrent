@@ -51,9 +51,9 @@ WIZARD_PASSWORD="${wizard_password:-}"
 WIZARD_PASS_HASH=""
 if [ -n "$WIZARD_PASSWORD" ]; then
     echo "管理员密码: (已设置)"
-    # 安全生成密码哈希：通过 stdin 传入密码，避免命令注入和 ps 泄露
-    if command -v python3 >/dev/null 2>&1 && [ -f "${TRIM_APPDEST}/bin/qbt_password.py" ]; then
-        WIZARD_PASS_HASH=$(echo "${WIZARD_PASSWORD}" | python3 "${TRIM_APPDEST}/bin/qbt_password.py" 2>/dev/null || echo "")
+    # 由 Rust 网关通过 stdin 生成密码哈希，避免命令注入和 ps 泄露
+    if [ -x "${TRIM_APPDEST}/bin/qbittorrent-gateway" ]; then
+        WIZARD_PASS_HASH=$(printf '%s' "${WIZARD_PASSWORD}" | "${TRIM_APPDEST}/bin/qbittorrent-gateway" password-hash 2>/dev/null || echo "")
     fi
 fi
 
@@ -116,11 +116,13 @@ if [ -f "$CONFIG_FILE" ]; then
                 next
             }
             if (in_preferences && $0 ~ /^WebUI\\Address=/) {
-                if (!addr_written) { print "WebUI\\Address=" addr; addr_written = 1; }
+                # 保留用户监听地址；仅在整份配置缺少该键时补默认值
+                if (!addr_written) { print $0; addr_written = 1; }
                 next
             }
             if (in_preferences && $0 ~ /^WebUI\\LocalHostAuth=/) {
-                if (!lha_written) { print "WebUI\\LocalHostAuth=" lha; lha_written = 1; }
+                # 保留用户本地认证设置；仅在整份配置缺少该键时补默认值
+                if (!lha_written) { print $0; lha_written = 1; }
                 next
             }
             if (in_preferences && wizard_user != "" && $0 ~ /^WebUI\\Username=/) {

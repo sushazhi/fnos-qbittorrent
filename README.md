@@ -2,8 +2,8 @@
 
 **功能强大的BitTorrent下载工具**，飞牛NAS版，接入统一网关。
 
-![qBittorrent](https://img.shields.io/badge/qBittorrent-5.3.0.0-blue?style=flat-square&logo=qbittorrent)
-![VueTorrent](https://img.shields.io/badge/VueTorrent-2.36.1-purple?style=flat-square&logo=vue.js)
+![qBittorrent](https://img.shields.io/badge/qBittorrent-5.3.1.0-blue?style=flat-square&logo=qbittorrent)
+![VueTorrent](https://img.shields.io/badge/VueTorrent-2.37.0-purple?style=flat-square&logo=vue.js)
 ![Platform](https://img.shields.io/badge/Platform-fnOS_1.1.31+-green?style=flat-square&logo=nas)
 ![MCP](https://img.shields.io/badge/MCP-%E2%9C%93%20AI%E6%8E%A5%E5%85%A5-8A2BE2?style=flat-square)
 ![License](https://img.shields.io/badge/License-GPL--2.0-blue?style=flat-square)
@@ -45,10 +45,10 @@ VueTorrent 为默认WebUI，如需切换至原生WebUI请在 qBittorrent 设置�
 ## 🏗️ 网关架构
 
 ```
-用户浏览器 → fnOS网关(5666) → qbittorrent.sock → Python反向代理 → 127.0.0.1:8080 → qbittorrent-nox
+用户浏览器 → fnOS网关(5666) → qbittorrent.sock → Rust网关 → 127.0.0.1:8080 → qbittorrent-nox
 ```
 
-代理功能：
+Rust 网关功能：
 - 自动剥离 `/app/qbittorrent` 路径前缀
 - `LocalHostAuth=false` + 代理从127.0.0.1转发 → 自动跳过WebUI登录
 - 拦截 `fetch`/`XMLHttpRequest`/`WebSocket` 中的绝对路径请求
@@ -56,7 +56,7 @@ VueTorrent 为默认WebUI，如需切换至原生WebUI请在 qBittorrent 设置�
 - WebSocket Upgrade 透传（原始TCP双向tunnel）
 - 非HTML响应保留gzip压缩透传，HTML响应解压重写
 - 动态读取配置文件端口，WebUI改端口后自动生效
-- 多线程并发处理
+- Tokio 异步并发处理，限制同时连接数
 - 统一更新检测脚本注入（`update-check.js`），VueTorrent（构建注入）与原生WebUI（网关注入）共用
 
 ---
@@ -69,48 +69,55 @@ VueTorrent 为默认WebUI，如需切换至原生WebUI请在 qBittorrent 设置�
 
 1. 打开 **应用中心** → 左下角 **手动安装**
 2. 选择对应架构的fpk文件：
-   - x86设备：`qbittorrent-5.3.0.0-amd64.fpk`
-   - ARM设备：`qbittorrent-5.3.0.0-arm64.fpk`
+   - x86设备：`qbittorrent-5.3.1.0-amd64.fpk`
+   - ARM设备：`qbittorrent-5.3.1.0-arm64.fpk`
 
 或命令行：
 
 ```bash
-appcenter-cli install-local qbittorrent-5.3.0.0-arm64.fpk
+appcenter-cli install-local qbittorrent-5.3.1.0-arm64.fpk
 ```
 
 ---
 
 ## 🏗️ 本地构建
 
-统一使用跨平台 Python 构建脚本 `build.py`，**在 Windows / Linux / macOS 上命令完全一致**，仅需安装 Python 3.8+（项目本身即依赖 Python，无额外负担）。
+统一使用跨平台 Python 构建脚本 `build.py`，**在 Windows / Linux / macOS 上命令一致**，仅需 Python 3.8+。Python 仅用于本地构建，fnOS 运行包不包含 Python。编译 Rust musl 网关需要目标架构的 musl C linker（Linux 可安装 `musl-tools`），也可使用 `cargo zigbuild`。
 
 ```bash
-# 基本用法（默认从 manifest 读取版本，默认架构 arm64）
-python build.py
+# 先编译目标架构的 Rust musl 网关（amd64 示例）
+rustup target add x86_64-unknown-linux-musl
+cargo build --manifest-path gateway/Cargo.toml --locked --release \
+  --target x86_64-unknown-linux-musl
 
-# 指定版本与架构
-python build.py --version 5.3.0.0 --arch amd64
-python build.py --version 5.3.0.0 --arch arm64
+# 使用预编译网关打包（arm64 示例）
+rustup target add aarch64-unknown-linux-musl
+cargo build --manifest-path gateway/Cargo.toml --locked --release \
+  --target aarch64-unknown-linux-musl
+python build.py --arch arm64 \
+  --gateway-binary gateway/target/aarch64-unknown-linux-musl/release/qbittorrent-gateway
 
 # 强制重新下载所有依赖
-python build.py --force
+python build.py --arch amd64 \
+  --gateway-binary gateway/target/x86_64-unknown-linux-musl/release/qbittorrent-gateway --force
 ```
 
 **参数说明**：
 
 | 参数 | 说明 | 默认值 |
 |------|------|--------|
-| `--version, -v` | 打包版本号（覆盖 manifest） | 读取 manifest |
+| `--version, -v` | 打包修订版本（前三段必须与版本锁一致） | 读取 manifest |
 | `--arch, -a` | 目标架构 `arm64` / `amd64` | `arm64` |
+| `--gateway-binary` | 预编译 Rust `qbittorrent-gateway` 路径 | 必需 |
 | `--force, -f` | 强制重新下载所有依赖 | 关闭 |
 
 **构建特性**：
-- **跨平台**：一份脚本在 Windows / Linux / macOS 通用，自动检测平台并选择对应的官方 `fnpack` 构建工具（`windows-amd64` / `linux-amd64` / `linux-arm` / `darwin-amd64` / `darwin-arm64`）
-- **零外部依赖**：下载用内置 `urllib`，解压用内置 `zipfile`，无需安装 `curl` / `unzip` / `jq`
-- 自动获取对应版本的qBittorrent-nox和VueTorrent
-- 智能代理策略：直连优先、加速源兜底。先直连 `github.com`，用 15 秒短超时（`DIRECT_PROBE_TIMEOUT`）探测连接与首包；探测失败才按 `gh-proxy.com` → `v4.gh-proxy.org` → `ghfast.top` → `ghproxy.imciel.com` 顺序切换。直连可用时享满速，被墙时最多只损失一次探测的时间
-- 统一更新检测脚本（`app/ui/update-check.js`），同时服务于VueTorrent与原生WebUI
-- 构建产物输出到项目根目录：`qbittorrent-<版本>-<架构>.fpk`
+- **版本锁定**：从 `upstream-versions.json` 读取 qBittorrent 5.3.1 / libtorrent 2.1.3、VueTorrent 2.37.0、fnpack 1.2.3 及官方 SHA256，不查询 `latest`
+- **严格校验**：所有下载及缓存命中均校验 SHA256；qBittorrent 与 Rust 网关必须为匹配架构的静态 ELF
+- **零 Python 运行时**：复制 `qbittorrent-gateway` 与 `app/ui/gateway/` 资源，并断言运行目录没有 `.py` 文件
+- **跨平台**：自动选择当前开发机的官方 fnpack 工具
+- **更新检测**：VueTorrent 与原生 WebUI 共用 `app/ui/update-check.js`
+- **构建产物**：项目根目录的 `qbittorrent-<版本>-<架构>.fpk`
 
 ---
 
@@ -149,7 +156,7 @@ http://<NAS_IP>:8080/api/v2/...     # WebUI API（如 auth/login、torrents/info
 >
 > 🔒 **安全提醒**：改为 `*` 后 WebUI 会同时监听 IPv6，若 NAS 拥有公网 IPv6 地址，WebUI 将直接暴露到互联网。请务必使用强密码，并在路由器/防火墙限制来源，避免被全网扫描访问。
 
-- 网关代理（`gateway-proxy.py`）从本机 `127.0.0.1:8080` 转发，改动监听地址不影响 fnOS 桌面 iframe 访问。
+- Rust 网关（`qbittorrent-gateway`）从本机 `127.0.0.1:8080` 转发，改动监听地址不影响 fnOS 桌面 iframe 访问。
 - WebUI/API 仍受 qBittorrent 用户名+密码保护（SSO 模式下为随机内部凭证），需先通过 `auth/login` 获取 cookie 才能调用 API。
 - 如需脚本/自动化调用，可参考 [qBittorrent WebUI API 文档](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0))，例如：
 
@@ -168,7 +175,7 @@ curl -s -b cookies.txt "http://<NAS_IP>:8080/api/v2/torrents/info"
 
 ## 🤖 MCP 服务（AI 客户端接入）
 
-应用内置 **qBittorrent MCP Server**（Streamable HTTP 传输，零第三方依赖），让 AI 客户端（DeepSeek Harness / Hermes / QwenPaw / OpenClaw 等）通过 MCP 协议直接管理下载任务：
+应用内置 **qBittorrent MCP Server**（由 Rust 网关提供，Streamable HTTP 传输），让 AI 客户端（DeepSeek Harness / Hermes / QwenPaw / OpenClaw 等）通过 MCP 协议直接管理下载任务：
 
 ```
 AI 客户端 ──HTTP POST /mcp (JSON-RPC 2.0)──> MCP Server (:8081) ──> 127.0.0.1:8080 qBittorrent WebUI API
@@ -261,7 +268,7 @@ qBittorrent WebUI API 有 100+ 端点，除上述专属工具外，`qb_api_reque
 - Key 即 qBittorrent **Web API Key**（可在 VueTorrent：设置 → WebUI → Web API Key 查看），每次请求实时读取，**轮换后立即生效，无需重启**
 - 未配置 API Key 时仅允许来自 `127.0.0.1` 的请求
 
-> 💡 更多技术细节可查看服务端脚本 `app/bin/mcp-server.py` 头部注释。
+> 💡 更多技术细节可查看 `gateway/src/mcp.rs` 与 `gateway/src/main.rs`。
 
 ---
 
@@ -275,25 +282,23 @@ qBittorrent WebUI API 有 100+ 端点，除上述专属工具外，`qb_api_reque
 
 ## 🔄 自动同步上游版本
 
-仓库配置了 GitHub Actions 工作流 **Monthly Upstream Sync**（`.github/workflows/monthly-upstream-sync.yml`）：
+仓库配置 GitHub Actions 工作流 **Weekly Upstream Sync**（`.github/workflows/weekly-upstream-sync.yml`）：
 
-- **每月最后一天**（UTC 00:00 / 北京时间 08:00）自动检查上游 [`userdocs/qbittorrent-nox-static`](https://github.com/userdocs/qbittorrent-nox-static) 的最新版本
-- **有更新** → 自动改写 `manifest`（`version` + `changelog`）→ 提交推送 → 打标签 → 触发构建并发布 Release
-- **无更新** → 不产生任何提交；但会检查当前版本是否已完整发布，若缺少远端标签或 GitHub Release 则自动补发（自愈上次的部分失败）
+- **每周一**（UTC 00:00 / 北京时间周一 08:00）检查 [`userdocs/qbittorrent-nox-static`](https://github.com/userdocs/qbittorrent-nox-static) 和 [`VueTorrent/VueTorrent`](https://github.com/VueTorrent/VueTorrent)
+- **有更新** → 自动更新 `manifest`（`version` + `changelog`）与 `upstream-versions.json`（版本 + SHA256）→ 提交推送 → 打标签 → 触发构建并发布 Release
+- **无更新** → 不提交；若当前版本缺少远端标签或 GitHub Release，则自动补发（自愈上次部分失败）
+- 运行包使用 **Rust 网关**，不再包含 Python 运行时脚本
 
-> `manifest` 的 `changelog` **只保留最新版本这一条**：每次同步都会整行覆盖，不会把历史版本的更新内容一直累加。GitHub Release 说明与 App 内「发现新版本」提示都取自这一条。
+> `manifest` 的 `changelog` 只保留最新版本这一条；构建固定使用版本锁中的 qBittorrent/libtorrent/VueTorrent/fnpack 版本与 SHA256，不随上游 `latest` 漂移。
 
-> GitHub Actions 的 cron 无法直接表达「每月最后一天」，因此工作流用 `cron: '0 0 28-31 * *'` 触发，再在运行时判断「明天是否为 1 号」来收敛到真正的月末。
-
-也可在 Actions 页面手动触发该工作流，`force` 可强制产生一次更新（测试用，仅手动触发有效），`dry_run` 只改 `manifest` 而不提交。
-
-版本判定规则：
+也可在 Actions 页面手动触发：`force` 可强制递增修订号（仅手动触发有效），`dry_run` 只检查并改写工作区文件，不提交、不推送、不发布。
 
 | 上游情况 | 处理 |
 | --- | --- |
-| 上游 qBittorrent 版本更高 | `version = <上游版本>.0`，changelog 记为「同步上游版本」 |
-| qBittorrent 相同但上游 libtorrent 更高 | 重新打包，修订号 +1（如 `5.2.4.0` → `5.2.4.1`），changelog 记为「重新打包」 |
-| qBittorrent 相同但上游 libtorrent 更低或相同 | 无更新，跳过（降级不触发新版本） |
+| qBittorrent 版本更高 | `version = <上游版本>.0` |
+| qBittorrent 相同但 libtorrent 更高 | 修订号 +1 |
+| qBittorrent/libtorrent 相同但 VueTorrent 更高 | 修订号 +1 |
+| 同版本资产 SHA256 改变 | 修订号 +1 |
 | 其余 | 无更新，跳过 |
 
 ---
@@ -305,10 +310,9 @@ fnos-qbittorrent/
 ├── app/
 │   ├── bin/
 │   │   ├── qbittorrent-nox        # qBittorrent守护进程
-│   │   ├── gateway-proxy.py       # Python反向代理（网关模式 + MCP服务托管）
-│   │   ├── mcp-server.py          # qBittorrent MCP Server（AI客户端接入）
-│   │   └── qbt_password.py        # PBKDF2密码哈希生成
+│   │   └── qbittorrent-gateway    # Rust网关（反向代理 + MCP + 生命周期工具）
 │   └── ui/
+│       ├── gateway/               # Rust网关内嵌的浏览器资源
 │       ├── vuetorrent/            # VueTorrent WebUI
 │       ├── config                 # 应用入口配置
 │       ├── images/                # 应用图标
@@ -331,8 +335,14 @@ fnos-qbittorrent/
 │   ├── config                     # 配置向导（含密码修改）
 │   ├── uninstall                  # 卸载向导
 │   └── upgrade                    # 升级向导
+├── gateway/
+│   ├── Cargo.toml
+│   ├── Cargo.lock
+│   └── src/                      # Rust网关源码
 ├── scripts/
-│   └── check_upstream.py          # 上游版本检查（每月自动同步使用）
+│   ├── check_upstream.py          # 每周检查qBittorrent/VueTorrent
+│   └── test_check_upstream.py     # 上游检查离线单元测试
+├── upstream-versions.json         # 固定上游版本与SHA256
 ├── build.py                       # 跨平台构建脚本（Windows/Linux/macOS）
 ├── manifest                       # 应用清单
 └── README.md
@@ -348,6 +358,7 @@ fnos-qbittorrent/
 |------|------|--------|
 | [**qBittorrent**](https://github.com/qbittorrent/qBittorrent) | 核心 BT 下载引擎 (`qbittorrent-nox`) | [GPL-2.0](https://github.com/qbittorrent/qBittorrent/blob/master/COPYING) |
 | [**VueTorrent**](https://github.com/VueTorrent/VueTorrent) | 现代 WebUI 界面 | [MIT](https://github.com/VueTorrent/VueTorrent/blob/master/LICENSE) |
+| [**Rust qBittorrent Gateway**](gateway/) | 统一网关、MCP 服务与生命周期工具 | [GPL-2.0](LICENSE) |
 | [**userdocs/qbittorrent-nox-static**](https://github.com/userdocs/qbittorrent-nox-static) | 静态编译的 qBittorrent-nox 二进制 | [GPL-2.0](https://github.com/userdocs/qbittorrent-nox-static/blob/main/LICENSE) |
 
 ### 致谢
