@@ -211,6 +211,25 @@ def version_match(component, expected):
     return load_versions().get(component) == expected
 
 
+def read_pinned_vuetorrent_version():
+    """读取仓库根目录 vuetorrent.version（发布时锁定的 VueTorrent 版本）。
+
+    这是「包内实际带的 WebUI 版本」的事实来源：CI 与本地构建都优先用它，
+    保证同一个版本号重建得到同一个 WebUI。文件不存在或内容非法时返回空串，
+    由调用方回退到上游 latest。
+    """
+    path = os.path.join(PROJECT_DIR, "vuetorrent.version")
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return ""
+    value = lines[0].strip().lstrip("v") if lines else ""
+    if value and re.fullmatch(r"\d+(?:\.\d+)*", value):
+        return value
+    return ""
+
+
 def qbt_sha256_for(arch):
     """qBittorrent-nox 按架构取哈希：arm64/amd64 的二进制不同，共用一个哈希没意义。"""
     per_arch = QBT_NOX_SHA256_ARM64 if arch == "arm64" else QBT_NOX_SHA256_AMD64
@@ -750,17 +769,21 @@ def main():
         sys.exit(1)
     log(f"  -> qBittorrent-nox release: {qbt_tag}", "cyan")
 
-    # 获取 VueTorrent 最新版本（不锁定版本；旧内核兼容问题由网关注入的
-    # "内核兼容性检测"脚本兜底：内核过旧时显示提示而非静默空白）
-    vue_ver = ""
-    try:
-        log("Fetching latest VueTorrent version...", "cyan")
-        req = urllib.request.Request(VUE_API, headers={"User-Agent": "build.py"})
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            rel = json.loads(resp.read().decode())
-        vue_ver = rel.get("tag_name", "").lstrip("v")
-    except Exception as e:
-        log(f"  (网络获取 VueTorrent 失败，尝试缓存: {e})", "yellow")
+    # VueTorrent 版本：优先用仓库锁定的 vuetorrent.version（发布记录的事实来源，
+    # CI 与本地构建因此得到同一个 WebUI）；没有该文件时才跟随上游 latest。
+    # 旧内核兼容问题由网关注入的"内核兼容性检测"脚本兜底：内核过旧时显示提示而非静默空白。
+    vue_ver = read_pinned_vuetorrent_version()
+    if vue_ver:
+        log(f"Using pinned VueTorrent version (vuetorrent.version): {vue_ver}", "cyan")
+    else:
+        try:
+            log("Fetching latest VueTorrent version...", "cyan")
+            req = urllib.request.Request(VUE_API, headers={"User-Agent": "build.py"})
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                rel = json.loads(resp.read().decode())
+            vue_ver = rel.get("tag_name", "").lstrip("v")
+        except Exception as e:
+            log(f"  (网络获取 VueTorrent 失败，尝试缓存: {e})", "yellow")
     if not vue_ver:
         vue_ver = load_versions().get("vuetorrent", "")
         if vue_ver:

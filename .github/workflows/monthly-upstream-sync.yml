@@ -1,8 +1,9 @@
 name: Monthly Upstream Sync
 
-# 每月最后一天检查上游 qBittorrent 版本：
-#   有更新 -> 改写 manifest（version + changelog）-> 提交推送 -> 打 tag -> 触发 Build and Release
-#   无更新 -> 不产生任何提交；但若当前版本缺少远端 tag 或 GitHub Release，则自动补发
+# 每月最后一天检查上游 qBittorrent 与 VueTorrent 版本：
+#   qBittorrent 有更新 -> 改写 manifest（version + changelog）-> 提交推送 -> 打 tag -> 触发 Build and Release
+#   VueTorrent 有更新 -> 递增打包修订号（5.3.1-1 -> 5.3.1-2）并更新 vuetorrent.version，随同一个提交发布
+#   都没有更新 -> 不产生任何提交；但若当前版本缺少远端 tag 或 GitHub Release，则自动补发
 #
 # 说明：GitHub Actions 的 cron 无法直接表达「每月最后一天」，
 # 因此采用「28-31 日触发 + 运行时判断明天是否为 1 号」的标准写法。
@@ -132,11 +133,40 @@ jobs:
             "${FORCE_ARGS[@]}"
 
       # ------------------------------------------------------------------
+      # 3b. 检查 VueTorrent 上游版本
+      #     VueTorrent 是打进 app/ui/vuetorrent/ 的 WebUI，发版节奏与 qBittorrent
+      #     无关。以前只有「qBittorrent 有更新」时才会顺带带上一版，上游 qbt 停更
+      #     就等于 WebUI 永远停在旧版本。这里按月比对一次：
+      #       上游 latest > vuetorrent.version -> 递增打包修订号，单独发一版
+      #       与 qBittorrent 更新同轮           -> 版本号已推到 <qbt>-1，只补 changelog
+      #
+      #     取上游失败直接让任务变红：宁可人工重跑，也不静默把旧 WebUI 留在包里
+      #     （月度任务失败是可见的，静默漏发要等用户反馈）。
+      # ------------------------------------------------------------------
+      - name: Check VueTorrent version and bump packaging revision
+        id: vue
+        if: steps.guard.outputs.is_last_day == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+
+          python3 scripts/check_vuetorrent.py \
+            --manifest manifest \
+            --version-file vuetorrent.version \
+            --qbt-updated "${{ steps.check.outputs.has_update }}" \
+            --write \
+            --github-output "$GITHUB_OUTPUT"
+
+      # ------------------------------------------------------------------
       # 4. 决定「目标版本」以及是否需要发布
       #    除正常「有更新」外，还覆盖两种部分失败后的自愈：
       #      - 上次已提交 manifest 但打 tag 失败  -> 远端 tag 缺失
       #      - tag 已推送但构建/发布失败          -> Release 缺失
       #    这两种情况下 has_update 会是 false，若不检查就会永久漏发布。
+      #
+      #    「有更新」包含两种情况：qBittorrent 更新（版本号已由检查脚本推进）与
+      #    只更新 VueTorrent（版本号已由 check_vuetorrent.py 递增修订号）。
       #
       #    本步骤用 always() 运行，保证即使检查步骤失败也仍会执行并写出
       #    output，使摘要步骤能读到默认值（否则表格显示空值）。
@@ -168,9 +198,13 @@ jobs:
           } >> "$GITHUB_OUTPUT"
 
           HAS_UPDATE="${{ steps.check.outputs.has_update }}"
+          VUE_CHANGED="${{ steps.vue.outputs.vue_changed }}"
 
           if [ "${HAS_UPDATE}" = "true" ]; then
             VERSION="${{ steps.check.outputs.new_version }}"
+          elif [ "${VUE_CHANGED}" = "true" ]; then
+            # 只有 VueTorrent 更新：check_vuetorrent.py 已把修订号 +1
+            VERSION="${{ steps.vue.outputs.vue_new_version }}"
           else
             VERSION="${{ steps.check.outputs.current_version }}"
           fi
@@ -195,6 +229,9 @@ jobs:
             if [ "${HAS_UPDATE}" = "true" ]; then
               SHOULD_PUBLISH="true"
               echo "有上游更新，目标版本 ${VERSION}"
+            elif [ "${VUE_CHANGED}" = "true" ]; then
+              SHOULD_PUBLISH="true"
+              echo "VueTorrent 有更新（${{ steps.vue.outputs.vue_current }} -> ${{ steps.vue.outputs.vue_latest }}），目标版本 ${VERSION}"
             elif [ "${TAG_MISSING}" = "true" ]; then
               SHOULD_PUBLISH="true"
               echo "::warning::上游无更新，但远端缺少 tag v${VERSION}，执行补发"
@@ -202,7 +239,7 @@ jobs:
               SHOULD_PUBLISH="true"
               echo "::warning::上游无更新，但 v${VERSION} 缺少 GitHub Release，执行补发"
             else
-              echo "上游无更新且 v${VERSION} 已完整发布，跳过（不提交、不构建）"
+              echo "上游 qBittorrent / VueTorrent 均无更新，且 v${VERSION} 已完整发布，跳过（不提交、不构建）"
             fi
           else
             echo "未取得 manifest 版本（检查步骤未成功），跳过"
@@ -224,6 +261,7 @@ jobs:
 
           HAS_UPDATE="${{ steps.check.outputs.has_update }}"
           WARNING="${{ steps.check.outputs.warning }}"
+          VUE_WARNING="${{ steps.vue.outputs.vue_warning }}"
 
           {
             echo "## 上游版本检查"
@@ -235,11 +273,16 @@ jobs:
             echo "| 上游最新 tag | \`${{ steps.check.outputs.upstream_tag }}\` |"
             echo "| 上游 qBittorrent / libtorrent | ${{ steps.check.outputs.upstream_qbt }} / ${{ steps.check.outputs.upstream_libtorrent }} |"
             echo "| 上游发布时间 | ${{ steps.check.outputs.upstream_published_at }} |"
+            echo "| 包内锁定 VueTorrent | \`${{ steps.vue.outputs.vue_current }}\` |"
+            echo "| 上游 VueTorrent 最新 | \`${{ steps.vue.outputs.vue_latest }}\`（${{ steps.vue.outputs.vue_published_at }}） |"
+            echo "| VueTorrent 是否有更新 | ${{ steps.vue.outputs.vue_changed }} |"
             echo "| 是否有更新 | ${HAS_UPDATE:-未知（检查步骤未产出结果）} |"
             echo ""
 
             if [ "${HAS_UPDATE}" = "true" ]; then
               echo "**结论：发现更新** -> \`${{ steps.check.outputs.new_version }}\`（${{ steps.check.outputs.reason }}）"
+            elif [ "${{ steps.vue.outputs.vue_changed }}" = "true" ]; then
+              echo "**结论：VueTorrent 有更新**（${{ steps.vue.outputs.vue_current }} -> ${{ steps.vue.outputs.vue_latest }}）-> \`${{ steps.release.outputs.version }}\`"
             elif [ "${HAS_UPDATE}" = "false" ]; then
               echo "**结论：上游无更新**（是否需要补发见下表）"
             else
@@ -249,6 +292,11 @@ jobs:
             if [ -n "${WARNING}" ]; then
               echo ""
               echo "> ⚠️ ${WARNING}"
+            fi
+
+            if [ -n "${VUE_WARNING}" ]; then
+              echo ""
+              echo "> ⚠️ VueTorrent：${VUE_WARNING}"
             fi
 
             echo ""
@@ -261,15 +309,29 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       # ------------------------------------------------------------------
-      # 6. 提交 manifest（仅「有更新」且非 dry_run）
+      # 6. 提交 manifest 与 VueTorrent 版本锁定（仅「有更新」且非 dry_run）
+      #    manifest 与 vuetorrent.version 必须进同一个提交：两者描述的是「这个版本号
+      #    对应的包内容」，拆开会出现 tag 指向一半旧一半新的状态。
       # ------------------------------------------------------------------
       - name: Commit manifest change
-        if: steps.check.outputs.has_update == 'true' && steps.guard.outputs.dry_run == 'false'
+        if: (steps.check.outputs.has_update == 'true' || steps.vue.outputs.vue_changed == 'true') && steps.guard.outputs.dry_run == 'false'
         run: |
           set -euo pipefail
 
-          git add manifest
-          git commit -m "chore: 同步上游版本 qbittorrent ${{ steps.check.outputs.upstream_qbt }} / libtorrent ${{ steps.check.outputs.upstream_libtorrent }}"
+          git add manifest vuetorrent.version
+
+          UPDATE_QBT="${{ steps.check.outputs.has_update }}"
+          VUE_CHANGED="${{ steps.vue.outputs.vue_changed }}"
+          QBT_MSG="qbittorrent ${{ steps.check.outputs.upstream_qbt }} / libtorrent ${{ steps.check.outputs.upstream_libtorrent }}"
+          VUE_MSG="VueTorrent ${{ steps.vue.outputs.vue_current }} -> ${{ steps.vue.outputs.vue_latest }}"
+
+          if [ "${UPDATE_QBT}" = "true" ] && [ "${VUE_CHANGED}" = "true" ]; then
+            git commit -m "chore: 同步上游版本 ${QBT_MSG}，${VUE_MSG}"
+          elif [ "${UPDATE_QBT}" = "true" ]; then
+            git commit -m "chore: 同步上游版本 ${QBT_MSG}"
+          else
+            git commit -m "chore: 更新 ${VUE_MSG}（重新打包）"
+          fi
 
           # 月度任务期间 main 可能已被其它提交推进，先 rebase 再推，避免非快进拒绝
           if ! git push origin "HEAD:${{ env.SYNC_BRANCH }}"; then
@@ -279,7 +341,7 @@ jobs:
             git push origin "HEAD:${{ env.SYNC_BRANCH }}"
           fi
 
-          echo "已提交并推送 manifest：version = ${{ steps.check.outputs.new_version }}"
+          echo "已提交并推送：version = ${{ steps.release.outputs.version }}"
 
       # ------------------------------------------------------------------
       # 7. 打 tag 并触发既有构建发布流水线
@@ -293,13 +355,15 @@ jobs:
 
           TAG="v${{ steps.release.outputs.version }}"
           HAS_UPDATE="${{ steps.check.outputs.has_update }}"
+          VUE_CHANGED="${{ steps.vue.outputs.vue_changed }}"
 
           if [ "${{ steps.release.outputs.tag_missing }}" = "false" ]; then
             # 已存在同名 tag。
             # 仅在「本次有新更新」时需要确认它指向本次刚推送的提交，
             # 否则构建会读取旧 tag 里的 manifest，产物版本与 changelog 不一致。
-            # 补发路径（has_update=false）下 tag 指向历史提交属正常，不做校验。
-            if [ "${HAS_UPDATE}" = "true" ]; then
+            # 补发路径（has_update=false 且 vue_changed=false）下 tag 指向历史提交属正常，
+            # 不做校验。
+            if [ "${HAS_UPDATE}" = "true" ] || [ "${VUE_CHANGED}" = "true" ]; then
               REMOTE_SHA="$(git rev-parse "refs/tags/${TAG}^{commit}")"
               HEAD_SHA="$(git rev-parse HEAD)"
               if [ "${REMOTE_SHA}" != "${HEAD_SHA}" ]; then
@@ -339,16 +403,15 @@ jobs:
             echo "::warning::上游 tag（${UPSTREAM_TAG:-未知} / qBittorrent ${UPSTREAM_QBT:-未知}）与目标版本 ${TARGET_QBT} 不一致，交由构建侧自行匹配"
           fi
 
-          # 同时固定本次构建用的 VueTorrent 版本：build-and-release 的默认值是
-          # latest，而 latest 随时间漂移——同一个 tag 隔几天重建会得到不同的 WebUI。
-          # 这里把当前上游 release tag 显式传下去，让构建输入与发布记录对得上。
-          # 解析失败只告警，由构建侧按 latest 处理（不阻断发布）。
-          VUE_TAG="$(gh api repos/VueTorrent/VueTorrent/releases/latest --jq .tag_name 2>/dev/null | tr -d ' \r\n' || true)"
-          VUE_TAG="${VUE_TAG#v}"
+          # 同时固定本次构建用的 VueTorrent 版本：以「该 tag 里的 vuetorrent.version」为准，
+          # 而不是触发时现取 latest。latest 会随时间漂移——补发历史 tag 时按 latest 构建
+          # 会把新 WebUI 塞进旧版本的包，与那个版本的 manifest/changelog 对不上。
+          # 早于版本锁定机制的老 tag 没有这个文件，退回不传参，由构建侧自行处理。
+          VUE_TAG="$(git show "${TAG}:vuetorrent.version" 2>/dev/null | tr -d ' \r\n' || true)"
           if [ -z "${VUE_TAG}" ]; then
-            echo "::warning::未能解析 VueTorrent 最新版本，构建侧将按 latest 处理"
+            echo "::warning::标签 ${TAG} 中没有 vuetorrent.version（早于版本锁定机制），构建侧将按 latest 处理"
           else
-            echo "固定 VueTorrent 版本：${VUE_TAG}"
+            echo "固定 VueTorrent 版本（取自 ${TAG}）：${VUE_TAG}"
           fi
 
           # 组装 dispatch 输入；一个都没有时按无输入触发（构建侧自行匹配）

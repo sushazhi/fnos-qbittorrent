@@ -23,11 +23,13 @@ permissions:
   contents: read
 
 env:
-  # 以前这里硬编码 "latest"：workflow_dispatch 声明了 vuetorrent_version 输入
-  # 却从没被用上，手动指定版本会被静默忽略。改为读输入（未提供/非 dispatch
-  # 事件时 inputs 为空，回退 latest）。实际解析出的版本会在 VueTorrent 步骤里
-  # 回写到 VUETORRENT_RESOLVED 并打印，保证同 tag 重建可复现。
-  VUETORRENT_VERSION: ${{ inputs.vuetorrent_version || 'latest' }}
+  # VueTorrent 版本以仓库根目录的 vuetorrent.version 为准（发布记录的事实来源）：
+  # 同一 tag 隔几天重建必须得到同一个 WebUI，月度同步工作流也按这个文件判定是否
+  # 需要重新打包。以前这里硬编码 "latest"，导致 latest 漂移且 VueTorrent 发新版
+  # 永远不会单独触发构建。
+  # 手动触发时可用 vuetorrent_version 输入覆盖（填 latest 表示跟随上游最新，不推荐）；
+  # 实际取值在「Resolve VueTorrent version」步骤里解析并写入 GITHUB_ENV。
+  VUETORRENT_VERSION_REQUESTED: ${{ inputs.vuetorrent_version || '' }}
 
 # 同一 tag 只允许一次构建：避免重复触发导致两个构建并发运行，
 # 以及第二个构建的 gh release create 因 Release 已存在而失败。
@@ -93,6 +95,33 @@ jobs:
           echo "APP_VERSION=${APP_VERSION}"
           echo "QBT_VER=${QBT_VER}"
 
+      - name: Resolve VueTorrent version
+        run: |
+          set -euo pipefail
+
+          VUE_SPEC="${VUETORRENT_VERSION_REQUESTED:-}"
+          VUE_SPEC="${VUE_SPEC#v}"
+
+          if [ -z "${VUE_SPEC}" ]; then
+            # 未显式指定：用仓库锁定的版本，保证「包内 WebUI」与 manifest/changelog
+            # 里记录的版本一致，且同一个 tag 重建结果可复现。
+            if [ -f vuetorrent.version ]; then
+              VUE_SPEC="$(tr -d ' \r\n' < vuetorrent.version)"
+              if [ -z "${VUE_SPEC}" ]; then
+                echo "::error::vuetorrent.version 为空"
+                exit 1
+              fi
+              echo "使用仓库锁定版本（vuetorrent.version）: ${VUE_SPEC}"
+            else
+              VUE_SPEC="latest"
+              echo "::warning::未找到 vuetorrent.version（该 tag 早于版本锁定机制），退回 latest"
+            fi
+          else
+            echo "使用调用方指定的 VueTorrent 版本: ${VUE_SPEC}"
+          fi
+
+          echo "VUETORRENT_VERSION=${VUE_SPEC}" >> "$GITHUB_ENV"
+
       # 仓库里的 scripts/test_*.py 是纯本地回归测试（用临时目录、桩程序，不需要
       # NAS 凭据）。以前 CI 从不跑它们，cmd/main 的启动自愈、配置键解析被改坏
       # 也照样能出包，只能等用户在 NAS 上踩到。
@@ -109,6 +138,7 @@ jobs:
             scripts/test_config_key_forms.py
             scripts/test_profile_acl.py
             scripts/test_version_scheme.py
+            scripts/test_vuetorrent_sync.py
           "
           for t in ${TESTS}; do
             if [ ! -f "${t}" ]; then
@@ -260,6 +290,20 @@ jobs:
           else
             echo "ERROR: VueTorrent directory not found"
             exit 1
+          fi
+
+          # 版本断言：VueTorrent 压缩包自带 version.txt，包内 WebUI 版本必须与
+          # manifest/changelog（以及 vuetorrent.version）记录的版本一致。否则会出现
+          # 「更新日志写着 2.39.0、界面还是旧版」这类只能靠用户反馈发现的问题。
+          if [ -f app/ui/vuetorrent/version.txt ]; then
+            PACKED_VUE_VER="$(tr -d ' \r\n' < app/ui/vuetorrent/version.txt)"
+            echo "包内 VueTorrent version.txt: ${PACKED_VUE_VER}"
+            if [ "${VUE_VER}" != "unresolved-latest" ] && [ "${PACKED_VUE_VER}" != "${VUE_VER}" ]; then
+              echo "::error::包内 VueTorrent 版本（${PACKED_VUE_VER}）与请求版本（${VUE_VER}）不一致"
+              exit 1
+            fi
+          else
+            echo "::warning::VueTorrent 压缩包内没有 version.txt，跳过版本断言"
           fi
 
           rm -rf vuetorrent vuetorrent.zip
