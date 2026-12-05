@@ -51,12 +51,22 @@ if [ "${TOMORROW}" = "01" ]; then ... # 今天是本月最后一天
 
 | 上游情况 | 处理 |
 | --- | --- |
-| 上游 qBittorrent 版本 > manifest 前 3 段 | 有新版本，`version = <上游版本>.0`，changelog 记为「同步上游版本」 |
-| 上游 qBittorrent 相同，libtorrent 高于 manifest 记录 | 重新打包，第 4 段（修订号）+1，changelog 记为「重新打包」 |
+| 上游 qBittorrent 版本 > manifest 前 3 段 | 有新版本，`version = <上游版本>-1`（如 `5.4.0-1`），changelog 记为「同步上游版本」 |
+| 上游 qBittorrent 相同，libtorrent 高于 manifest 记录 | 重新打包，修订号 +1（如 `5.3.1-1` → `5.3.1-2`），changelog 记为「重新打包」 |
 | 上游 qBittorrent 相同，libtorrent 低于或等于 manifest 记录 | 无更新，跳过（降级不会触发新版本） |
 | 其余 | 无更新，跳过 |
 
+> 版本号形态是 `x.y.z-N`：前三段是上游 qBittorrent 版本线（构建与 CI 靠它匹配上游 release tag），`-N` 是本仓库的打包修订号。fnOS 应用中心按数值比较 `-N`（`5.3.1-2 > 5.3.1-1`），但 `-N` 压不过同前缀的四段历史版本（`5.3.1-99 < 5.3.1.1`）。四段写法 `x.y.z.N` 已被 fnpack 1.3.x 拒绝（无法签名），不再使用。
+
 > 若 `manifest` 的 changelog 中缺少 libtorrent 记录，libtorrent 规则无法生效，脚本会输出 `::warning::` 提示，避免上游 libtorrent 升级被静默漏掉。
+
+### 打包签名（fnpack 1.3.4）
+
+`build-and-release.yml` 使用 **fnpack 1.3.4**（1.3.3 的 Windows 版打包收尾会 `sync` 只读句柄而失败，已修）。1.3.x 起 `fnpack build` 默认对 fpk 签名：
+
+- 仓库 Secrets 配置 `FNPACK_KEY`（开发者私钥 PEM）与 `FNPACK_CRT`（开发者证书 PEM）时，workflow 先 `fnpack cert import` 再打包，产物带 `META-INF/signature.json` / `checksums.json` / `developer.crt`；workflow 会校验签名文件确实存在。
+- 缺任一 secret 时退回 `--nosign` 并输出 `::warning::`——未签名包能手动安装调试，但**不能提交应用中心上架**。
+- 可执行位必须在**打包前**补（workflow 对 `cmd/*`、`app/bin/*` 执行 `chmod +x`）：打包后改写归档会改变 `app.tgz` 的 sha256，`checksums.json` 与签名随之失效。
 
 ### 为什么用 `gh workflow run` 而不是靠标签推送自动触发
 
@@ -91,7 +101,7 @@ python3 scripts/check_upstream.py --force --write
 
 ### 触发条件
 
-- 推送 `v*` 标签（例如 `v5.2.4.0`）
+- 推送 `v*` 标签（例如 `v5.3.1-1`）
 - 创建 Pull Request 到 `main` / `develop` / `test`
 - 手动触发（可选择 VueTorrent 版本）
 - 被 Monthly Upstream Sync 通过 `gh workflow run` 触发（此时 `github.ref` 为该 tag，因此也会创建 Release）
@@ -100,11 +110,23 @@ python3 scripts/check_upstream.py --force --write
 
 - ✅ 支持多架构（amd64, arm64）
 - ✅ 从 userdocs 静态构建下载 qBittorrent-nox（musl 静态链接），版本由 `manifest` 决定
+- ✅ 交叉编译 Go 网关代理（`gateway/` → `app/bin/qbittorrent-gateway-<arch>`，`CGO_ENABLED=0` 纯静态）
 - ✅ 集成 VueTorrent WebUI 与更新检查脚本
 - ✅ 创建 .fpk 包格式
 - ✅ 上传构建产物（保留30天）
 - ✅ 标签构建时自动创建 GitHub Release
 - ✅ 校验下载到的二进制版本与 `manifest` 一致（不一致直接失败，避免产出「包名与内容不符」的包）
+
+### Go 网关代理的构建与测试
+
+代理的转发/注入热路径由 `gateway/` 下的 Go 代码实现（原 Python 版已移除）。CI 在构建产物前会：
+
+1. `actions/setup-go` 安装 Go（`go.mod` 要求 1.21+）
+2. 在 `gateway/` 里执行 `gofmt -l`（有未格式化文件直接失败）、`go vet ./...`、`go test ./...`
+3. 按 matrix 的 `arch` 交叉编译：`GOARCH=<arch> CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" -o app/bin/qbittorrent-gateway-<arch> .`
+
+本地 `python build.py` 也会做同样的事（需要本机有 Go 1.21+），产物落在 `.local-build/app/bin/`。
+
 
 ### 环境配置
 
@@ -154,8 +176,8 @@ Release 由 `build-and-release.yml` 中的 `release` job 负责，**没有单独
 #### 方法 1: 手动推送标签
 
 ```bash
-git tag -a v5.2.4.0 -m "Release version 5.2.4.0"
-git push origin v5.2.4.0
+git tag -a v5.3.1-1 -m "Release version 5.3.1-1"
+git push origin v5.3.1-1
 ```
 
 #### 方法 2: 由 Monthly Upstream Sync 自动完成
@@ -190,7 +212,7 @@ git push origin v5.2.4.0
 
 1. 修改 `manifest` 的 `version` 与 `changelog`
 2. 合并到 main
-3. 推送同名标签（`git push origin v5.2.4.0`）
+3. 推送同名标签（`git push origin v5.3.1-1`）
 4. `build-and-release.yml` 自动构建并创建 GitHub Release
 
 ### 故障排查
@@ -227,6 +249,21 @@ python3 scripts/check_upstream.py                  # 只检查，打印结果
 python3 scripts/check_upstream.py --write          # 检查并改写 manifest
 python3 scripts/check_upstream.py --force --write  # 强制产生一次更新（测试用）
 ```
+
+### 目录选择器前端测试（可选，需要 jsdom）
+
+`scripts/test_picker_js.mjs` 用 jsdom 回归目录选择器的前端行为（字段装饰、iframe 直连、
+新标签页授权回调、VueTorrent 组件 emit、弹窗拦截等）。jsdom 不在仓库依赖里，CI 默认不跑；
+需要时本地安装后指定 `NODE_PATH` 运行：
+
+```bash
+mkdir -p /tmp/qb-picker && cd /tmp/qb-picker && pnpm add jsdom
+cd <repo>
+NODE_PATH=/tmp/qb-picker/node_modules node scripts/test_picker_js.mjs
+```
+
+未安装 jsdom 时脚本打印 skip 并返回 0。后端侧（注入内容、回调页响应头、
+`/api/convert-path` 校验与降级）由 `gateway/picker_test.go` 随 `go test ./...` 覆盖。
 
 ### 使用 act 本地测试 Actions
 
@@ -295,3 +332,5 @@ act workflow_dispatch -j sync --input dry_run=true
 - [fnOS 开发者文档](https://developer.fnnas.com/)
 - [项目 README](../README.md)
 - [fnOS 开发文档 (llms.txt)](https://developer.fnnas.com/llms.txt)
+
+

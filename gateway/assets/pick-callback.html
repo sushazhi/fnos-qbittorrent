@@ -1,0 +1,120 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>目录选择结果</title>
+<style>
+  :root { color-scheme: light dark; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    display: flex; align-items: center; justify-content: center;
+    background: #f5f6f8; color: #1f2430;
+    font: 14px/1.7 -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  .card {
+    width: min(420px, 86vw); padding: 28px 24px; text-align: center;
+    background: #fff; border-radius: 16px; box-shadow: 0 18px 50px rgba(20, 26, 40, .12);
+  }
+  .icon {
+    width: 44px; height: 44px; margin: 0 auto 16px; border-radius: 999px;
+    display: flex; align-items: center; justify-content: center;
+    background: rgba(10, 132, 255, .12); color: #0a84ff; font-size: 22px;
+  }
+  #qb-msg { font-size: 15px; font-weight: 600; margin-bottom: 8px; }
+  .hint { color: #6b7280; font-size: 12px; }
+  @media (prefers-color-scheme: dark) {
+    body { background: #16181d; color: #eceef3; }
+    .card { background: #1f2229; box-shadow: 0 18px 50px rgba(0, 0, 0, .5); }
+    .hint { color: #9aa3b2; }
+  }
+</style>
+</head>
+<body>
+<div class="card">
+  <div class="icon">✓</div>
+  <div id="qb-msg">正在返回选择结果…</div>
+  <div class="hint" id="qb-hint" hidden>请回到 qBittorrent 页面手动重新选择。</div>
+</div>
+<script>
+/*
+ * 目录授权回调页（网关在 /app/qbittorrent/__qb-pick-callback.html 直接返回本页）。
+ *
+ * 系统授权完成后会把 status / error / method / appName / state / path(JSON) 拼在
+ * redirectUri 上；本页只做三件事：
+ *   1. 解析 query（不信任内容，全部按字符串/数组过滤）；
+ *   2. 同源校验后 window.opener.postMessage 回原页面（原页面按 state 匹配请求）；
+ *   3. 关闭自身。
+ * 本页不渲染用户输入，也不加载任何外部资源，CSP 由网关下发为 default-src 'none'。
+ */
+(function () {
+  'use strict';
+
+  var q;
+  try {
+    q = new URLSearchParams(window.location.search);
+  } catch (e) {
+    q = null;
+  }
+  function get(name) {
+    if (!q) { return ''; }
+    return q.get(name) || '';
+  }
+
+  var payload = {
+    type: 'qb:pick',
+    state: get('state').slice(0, 200),
+    status: get('status'),
+    error: get('error'),
+    method: get('method'),
+    paths: []
+  };
+  try {
+    var raw = get('path');
+    var arr = raw ? JSON.parse(raw) : null;
+    if (Object.prototype.toString.call(arr) === '[object Array]') {
+      for (var i = 0; i < arr.length; i++) {
+        if (typeof arr[i] === 'string' && arr[i]) { payload.paths.push(arr[i]); }
+      }
+    }
+  } catch (e) {}
+
+  var ok = payload.status === 'success' && payload.paths.length > 0;
+  var msg = document.getElementById('qb-msg');
+  if (ok) {
+    msg.textContent = '已选择，正在返回…';
+  } else if (payload.status === 'cancel') {
+    msg.textContent = '已取消，正在返回…';
+  } else if (payload.error) {
+    msg.textContent = '授权未完成：' + payload.error;
+  } else {
+    msg.textContent = '授权未完成，正在返回…';
+  }
+
+  var delivered = false;
+  try {
+    var opener = window.opener;
+    if (opener && !opener.closed) {
+      opener.postMessage(payload, window.location.origin);
+      delivered = true;
+    }
+  } catch (e) {}
+
+  if (!delivered) {
+    // 没有 opener（被 noopener、移动端或用户手动打开）：结果没法自动回填，
+    // 至少把路径暂存下来，并给用户明确的下一步提示。
+    try {
+      sessionStorage.setItem('qbPickLastResult', JSON.stringify(payload));
+    } catch (e) {}
+    var hint = document.getElementById('qb-hint');
+    if (hint) { hint.hidden = false; }
+    msg.textContent = ok ? '已选择目录（未检测到应用窗口）' : '授权未完成';
+  } else {
+    setTimeout(function () {
+      try { window.close(); } catch (e) {}
+    }, 80);
+  }
+})();
+</script>
+</body>
+</html>

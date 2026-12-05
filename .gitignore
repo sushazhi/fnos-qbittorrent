@@ -9,9 +9,6 @@ build/
 dist/
 out/
 bin/
-!app/bin/
-/app/bin/qbittorrent-nox
-/app/bin/__pycache__/
 obj/
 lib/
 
@@ -129,6 +126,11 @@ release_notes.md
 # Artifact directories
 artifacts/
 build-output/
+
+# Go 网关本地构建产物（build.py / go build 生成，架构二进制随 fpk 发布，不入库）
+/gateway/*.exe
+/gateway/gateway
+/gateway/*.test
 
 
 # 测试脚本凭据（通过环境变量 QBT_NAS_HOST/USER/PASS 提供，绝不提交）

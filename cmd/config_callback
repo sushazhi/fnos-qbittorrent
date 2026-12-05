@@ -10,6 +10,13 @@ CONFIG_FILE="${DATA_DIR}/qBittorrent/config/qBittorrent.conf"
 PID_FILE="${TRIM_PKGTMP}/${APP_NAME}.pid"
 MAIN_SCRIPT="${CMD_DIR}/main"
 UI_CONFIG="${TRIM_APPDEST}/ui/config"
+BIN_DIR="${TRIM_APPDEST}/bin"
+# 口令哈希由网关二进制的 password-hash 子命令生成（原 qbt_password.py 已移除）
+GATEWAY_BIN=""
+case "$(uname -m 2>/dev/null)" in
+    x86_64|amd64)  GATEWAY_BIN="${BIN_DIR}/qbittorrent-gateway-amd64" ;;
+    aarch64|arm64) GATEWAY_BIN="${BIN_DIR}/qbittorrent-gateway-arm64" ;;
+esac
 
 # 公共锁工具：避免锁文件放在临时目录导致的残留死锁
 # shellcheck source=upgrade_lock.sh
@@ -52,8 +59,8 @@ WIZARD_PASS_HASH=""
 if [ -n "$WIZARD_PASSWORD" ]; then
     echo "管理员密码: (已设置)"
     # 安全生成密码哈希：通过 stdin 传入密码，避免命令注入和 ps 泄露
-    if command -v python3 >/dev/null 2>&1 && [ -f "${TRIM_APPDEST}/bin/qbt_password.py" ]; then
-        WIZARD_PASS_HASH=$(echo "${WIZARD_PASSWORD}" | python3 "${TRIM_APPDEST}/bin/qbt_password.py" 2>/dev/null || echo "")
+    if [ -n "$GATEWAY_BIN" ] && [ -x "$GATEWAY_BIN" ]; then
+        WIZARD_PASS_HASH=$(printf '%s' "${WIZARD_PASSWORD}" | "$GATEWAY_BIN" password-hash 2>/dev/null || echo "")
     fi
 fi
 
@@ -83,74 +90,159 @@ if [ -f "$CONFIG_FILE" ]; then
     fi
 
     TMP_CONFIG=$(mktemp)
-    awk -v alt_ui="${ALT_UI_ENABLED}" -v addr="${WEBUI_ADDRESS}" -v lha="${LOCALHOST_AUTH}" -v wizard_user="${WIZARD_USERNAME}" -v wizard_pass="${WIZARD_PASS_HASH}" -v root="${TRIM_APPDEST}/ui/vuetorrent" '
-        BEGIN {
-            in_preferences = 0;
-            alt_written = 0;
-            addr_written = 0;
-            lha_written = 0;
-            user_written = 0;
-            pass_written = 0;
-            root_written = 0;
+
+    # qBittorrent 5.x 把 WebUI 相关键写成 [WebUI] 段内的裸键
+    # （AlternativeUIEnabled= / Address= / RootFolder= …），历史版本写在
+    # [Preferences] 段的 WebUI\xxx 形式。此前这里只改后者，于是在 5.x 配置上
+    # 「设置 → 界面类型」只是往 [Preferences] 里写了一条 qBittorrent 根本不读的
+    # 键：保存显示成功，界面纹丝不动（静默失效）。
+    # 现在两种写法都改：有 [WebUI] 段就改段内裸键，并清掉段内的 WebUI\ 死键；
+    # 纯历史配置继续改带前缀的键。缺键补进各自所在的段，绝不追加到文件末尾。
+    awk -v alt_ui="${ALT_UI_ENABLED}" -v addr="${WEBUI_ADDRESS}" -v lha="${LOCALHOST_AUTH}" \
+        -v wizard_user="${WIZARD_USERNAME}" -v wizard_pass="${WIZARD_PASS_HASH}" \
+        -v root="${TRIM_APPDEST}/ui/vuetorrent" '
+        function flush_webui() {
+            if (!w_alt)  { print "AlternativeUIEnabled=" alt_ui; w_alt = 1 }
+            if (!w_addr) { print "Address=" addr; w_addr = 1 }
+            if (!w_lha)  { print "LocalHostAuth=" lha; w_lha = 1 }
+            if (!w_user && wizard_user != "") { print "Username=" wizard_user; w_user = 1 }
+            if (!w_pass && wizard_pass != "") { print "Password_PBKDF2=" wizard_pass; w_pass = 1 }
+            if (alt_ui == "true" && !w_root) { print "RootFolder=" root; w_root = 1 }
+        }
+        # 只有纯历史配置（没有 [WebUI] 段）才继续补 WebUI\ 前缀键：
+        # 5.x 配置里补这种键会被 qBittorrent 当成无效键，越写越乱。
+        function flush_pref() {
+            if (has_webui) return
+            if (!p_alt)  { print "WebUI\\AlternativeUIEnabled=" alt_ui; p_alt = 1 }
+            if (!p_addr) { print "WebUI\\Address=" addr; p_addr = 1 }
+            if (!p_lha)  { print "WebUI\\LocalHostAuth=" lha; p_lha = 1 }
+            if (!p_user && wizard_user != "") { print "WebUI\\Username=" wizard_user; p_user = 1 }
+            if (!p_pass && wizard_pass != "") { print "WebUI\\Password_PBKDF2=" wizard_pass; p_pass = 1 }
+            if (alt_ui == "true" && !p_root) { print "WebUI\\RootFolder=" root; p_root = 1 }
+        }
+        # 第一遍（文件传两次）：先摸清有哪些段，决定缺键该补到哪个段
+        NR == FNR {
+            if ($0 ~ /^\[WebUI\][ \t]*$/) has_webui = 1
+            if ($0 ~ /^\[Preferences\][ \t]*$/) has_pref = 1
+            next
         }
         {
             if ($0 ~ /^\[/) {
-                # 离开 section 时补写未出现的字段
-                if (in_preferences) {
-                    if (!alt_written) print "WebUI\\AlternativeUIEnabled=" alt_ui
-                    if (!addr_written) print "WebUI\\Address=" addr
-                    if (!lha_written) print "WebUI\\LocalHostAuth=" lha
-                    if (wizard_user != "" && !user_written) print "WebUI\\Username=" wizard_user
-                    if (wizard_pass != "" && !pass_written) print "WebUI\\Password_PBKDF2=" wizard_pass
-                    if (alt_ui == "true" && !root_written) print "WebUI\\RootFolder=" root
+                # 离开段时补齐缺键，保证键落在段内而不是文件末尾
+                if (in_webui) { flush_webui(); in_webui = 0 }
+                if (in_pref)  { flush_pref();  in_pref = 0 }
+                if ($0 ~ /^\[WebUI\][ \t]*$/) {
+                    print $0; in_webui = 1; webui_seen = 1; next
                 }
-                # 进入新 section
-                in_preferences = ($0 == "[Preferences]")
+                if ($0 ~ /^\[Preferences\][ \t]*$/) {
+                    print $0; in_pref = 1; pref_seen = 1; next
+                }
                 print $0
                 next
             }
 
-            # [Preferences] 字段
-            if (in_preferences && $0 ~ /^WebUI\\AlternativeUIEnabled=/) {
-                if (!alt_written) { print "WebUI\\AlternativeUIEnabled=" alt_ui; alt_written = 1; }
-                next
+            # ---- [WebUI] 段内的规范写法（qBittorrent 5.x 原生）----
+            if (in_webui) {
+                # 段内的 WebUI\xxx 会被解析成 WebUI\WebUI\xxx，是死键，清掉
+                if ($0 ~ /^[ \t]*WebUI\\/) { next }
+                if ($0 ~ /^[ \t]*AlternativeUIEnabled=/) {
+                    if (!w_alt) { print "AlternativeUIEnabled=" alt_ui; w_alt = 1 }
+                    next
+                }
+                if ($0 ~ /^[ \t]*Address=/) {
+                    if (!w_addr) { print "Address=" addr; w_addr = 1 }
+                    next
+                }
+                if ($0 ~ /^[ \t]*LocalHostAuth=/) {
+                    if (!w_lha) { print "LocalHostAuth=" lha; w_lha = 1 }
+                    next
+                }
+                if ($0 ~ /^[ \t]*Username=/) {
+                    if (!w_user) {
+                        if (wizard_user != "") print "Username=" wizard_user
+                        else print $0
+                        w_user = 1
+                    }
+                    next
+                }
+                if ($0 ~ /^[ \t]*Password_PBKDF2=/) {
+                    if (!w_pass) {
+                        if (wizard_pass != "") print "Password_PBKDF2=" wizard_pass
+                        else print $0
+                        w_pass = 1
+                    }
+                    next
+                }
+                if ($0 ~ /^[ \t]*RootFolder=/) {
+                    if (!w_root) {
+                        if (alt_ui == "true") print "RootFolder=" root
+                        else print $0
+                        w_root = 1
+                    }
+                    next
+                }
             }
-            if (in_preferences && $0 ~ /^WebUI\\Address=/) {
-                if (!addr_written) { print "WebUI\\Address=" addr; addr_written = 1; }
-                next
-            }
-            if (in_preferences && $0 ~ /^WebUI\\LocalHostAuth=/) {
-                if (!lha_written) { print "WebUI\\LocalHostAuth=" lha; lha_written = 1; }
-                next
-            }
-            if (in_preferences && wizard_user != "" && $0 ~ /^WebUI\\Username=/) {
-                if (!user_written) { print "WebUI\\Username=" wizard_user; user_written = 1; }
-                next
-            }
-            if (in_preferences && wizard_pass != "" && $0 ~ /^WebUI\\Password_PBKDF2=/) {
-                if (!pass_written) { print "WebUI\\Password_PBKDF2=" wizard_pass; pass_written = 1; }
-                next
-            }
-            if (in_preferences && alt_ui == "true" && $0 ~ /^WebUI\\RootFolder=/) {
-                if (!root_written) { print "WebUI\\RootFolder=" root; root_written = 1; }
-                next
+
+            # ---- [Preferences] 段内的历史写法（WebUI\xxx）----
+            if (in_pref) {
+                if ($0 ~ /^WebUI\\AlternativeUIEnabled=/) {
+                    if (!p_alt) { print "WebUI\\AlternativeUIEnabled=" alt_ui; p_alt = 1 }
+                    next
+                }
+                if ($0 ~ /^WebUI\\Address=/) {
+                    if (!p_addr) { print "WebUI\\Address=" addr; p_addr = 1 }
+                    next
+                }
+                if ($0 ~ /^WebUI\\LocalHostAuth=/) {
+                    if (!p_lha) { print "WebUI\\LocalHostAuth=" lha; p_lha = 1 }
+                    next
+                }
+                if ($0 ~ /^WebUI\\Username=/) {
+                    if (!p_user) {
+                        if (wizard_user != "") print "WebUI\\Username=" wizard_user
+                        else print $0
+                        p_user = 1
+                    }
+                    next
+                }
+                if ($0 ~ /^WebUI\\Password_PBKDF2=/) {
+                    if (!p_pass) {
+                        if (wizard_pass != "") print "WebUI\\Password_PBKDF2=" wizard_pass
+                        else print $0
+                        p_pass = 1
+                    }
+                    next
+                }
+                if ($0 ~ /^WebUI\\RootFolder=/) {
+                    if (!p_root) {
+                        if (alt_ui == "true") print "WebUI\\RootFolder=" root
+                        else print $0
+                        p_root = 1
+                    }
+                    next
+                }
             }
 
             print $0
         }
         END {
-            if (in_preferences) {
-                if (!alt_written) print "WebUI\\AlternativeUIEnabled=" alt_ui
-                if (!addr_written) print "WebUI\\Address=" addr
-                if (!lha_written) print "WebUI\\LocalHostAuth=" lha
-                if (wizard_user != "" && !user_written) print "WebUI\\Username=" wizard_user
-                if (wizard_pass != "" && !pass_written) print "WebUI\\Password_PBKDF2=" wizard_pass
-                if (alt_ui == "true" && !root_written) print "WebUI\\RootFolder=" root
+            if (in_webui) flush_webui()
+            if (in_pref)  flush_pref()
+            # 配置里既没有 [WebUI] 也没有 [Preferences]：补一个 [WebUI] 段。
+            # 直接往文件末尾追加键会落进最后一个 section，变成死键。
+            if (!webui_seen && !pref_seen) {
+                print "[WebUI]"
+                flush_webui()
             }
         }
-    ' "$CONFIG_FILE" > "$TMP_CONFIG"
+    ' "$CONFIG_FILE" "$CONFIG_FILE" > "$TMP_CONFIG"
 
-    mv "$TMP_CONFIG" "$CONFIG_FILE"
+    if [ -s "$TMP_CONFIG" ]; then
+        mv "$TMP_CONFIG" "$CONFIG_FILE"
+    else
+        rm -f "$TMP_CONFIG"
+        echo "警告：配置合并结果为空，保留原配置未改动" >&2
+    fi
     [ "$HAVE_LOCK_LIB" = "1" ] && qbt_unlock
     echo "qBittorrent配置文件已更新"
 else

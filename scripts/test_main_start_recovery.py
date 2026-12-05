@@ -153,7 +153,7 @@ def test_no_false_port_report():
     sb = Sandbox(mode="fastquit")
     try:
         with open(sb.log, "w", encoding="utf-8") as f:
-            f.write("[2026-10-28 18:36:33] gateway-proxy started: ... -> 127.0.0.1:8080\n"
+            f.write("[2026-10-28 18:36:33] gateway started: ... -> 127.0.0.1:8080\n"
                     "Traceback (most recent call last):\n"
                     "OSError: [Errno 98] Address already in use\n")
         out = sb.run("start")

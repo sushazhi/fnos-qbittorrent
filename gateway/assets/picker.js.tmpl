@@ -1,0 +1,1343 @@
+<script>
+/*
+ * __QB_PICKER__ —— fnOS 文件夹选择器接入层
+ *
+ * 目标：让 VueTorrent 与 qBittorrent 原生 WebUI 里所有「目录 / 文件」输入框
+ * 都能一键调用 fnOS 宿主的文件夹选择器，不需要改上游 UI 源码。
+ *
+ * 两种运行环境（决定用哪条授权通道）：
+ *
+ *  1) fnOS 桌面 iframe（VueTorrent 默认）：页面有 Penpal 桥，直接调
+ *     sdk.pickUserFile({directory:true})，宿主弹出选择器并同步返回路径。
+ *     选择器会顺带把该目录授权给应用用户，qBittorrent 进程之后才写得进去。
+ *
+ *  2) 独立标签页（原生 WebUI 默认、或点「新标签页打开」）：没有 Penpal 对端，
+ *     必须走官方路由授权：window.open('/app-auth/pick-user-file?...&redirectUri='),
+ *     系统授权完成后跳到回调页，回调页用 window.opener.postMessage 把结果送回。
+ *
+ * 安全与降级约定：
+ *  - 任何异常都不能影响宿主页面：所有入口 try/catch，装饰失败静默跳过；
+ *  - 找不到字段就退出（上游 UI 改版时只是没有按钮，不会报错）；
+ *  - 危险字段（WebUI 静态文件位置）明确排除，选错目录会让界面 404；
+ *  - 只在经由统一网关访问的页面上生效（/app-auth 与回调页都由网关提供）。
+ */
+(function () {
+  'use strict';
+
+  // 启动标记：脚本未执行（没注入 / 被 CSP 拦截 / 旧构建）时连这个都没有。
+  // 排查时先看 window.__qbPickLoaded，再看 window.__qbPickError。
+  window.__qbPickLoaded = "1.0.0";
+
+  if (window.__qbPick) {
+    return;
+  }
+
+  try {
+
+  var PREFIX = "{{PREFIX}}";
+  var APP_NAME = "qbittorrent";
+  var CALLBACK_PATH = PREFIX + "/__qb-pick-callback.html";
+
+  // fnOS 授权路由：方法名 -> /app-auth 下的子路径
+  var AUTH_ROUTES = {
+    pickUserFile: "pick-user-file",
+    pickFile: "pick-user-file",
+    pickSharedFile: "pick-shared-file",
+    authorizeUserFile: "authorize-user-file"
+  };
+  // 选择器左侧可见分组（老系统不认识的枚举会被忽略，不影响主流程）
+  var SIDEBAR_GROUPS = ["myFiles", "otherShare", "external", "remote", "favorites", "team"];
+
+  var IS_IFRAME = window.self !== window.top;
+  // 只有「直接挂在 fnOS 桌面里的应用页面」才有 Penpal 桥：
+  //  - 应用自己的对话框 iframe（原生 WebUI 的添加种子/选项等）父页面仍是应用页面，
+  //    桥连不上，必须直接走授权路由；
+  //  - 父页面跨域时也拿不到宿主，同样走授权路由。
+  var HOST_FRAME = (function () {
+    if (!IS_IFRAME) { return false; }
+    try {
+      var pp = window.parent.location.pathname || "";
+      return pp !== PREFIX && pp.indexOf(PREFIX + "/") !== 0;
+    } catch (e) {
+      return false;
+    }
+  })();
+  var ORIGIN = window.location.protocol + "//" + window.location.host;
+  var UNDER_GATEWAY = window.location.pathname === PREFIX ||
+    window.location.pathname.indexOf(PREFIX + "/") === 0;
+  var DEBUG = /[?&]qbdebug=1(?:&|$)/.test(window.location.search);
+
+  var HOST_READY_WAIT = 4000;      // 等 Penpal 桥就绪的上限
+  var HOST_PROBE_WAIT = 2500;      // 探测宿主是否真的响应（决定走直调还是授权路由）
+  var PICK_TIMEOUT = 10 * 60 * 1000; // 一次选择最多等 10 分钟（翻目录可能很久）
+  var SCAN_DELAY = 250;            // 原生 DOM 扫描节流
+  var VUE_WALK_MIN_GAP = 1200;     // Vue 组件树遍历最小间隔
+
+  // 明确不接选择器的字段：WebUI 静态文件位置一旦被指到别处，VueTorrent 直接 404。
+  var EXCLUDED_IDS = { webui_files_location_textarea: 1 };
+
+  function debug() {
+    if (!DEBUG || !window.console) { return; }
+    try {
+      console.log.apply(console, ["[qb-pick]"].concat(Array.prototype.slice.call(arguments)));
+    } catch (e) {}
+  }
+
+  function later(fn, ms) {
+    return setTimeout(fn, ms || 0);
+  }
+
+  /* ======================================================================
+   * 1. 轻量 toast（不依赖宿主页面已有的实现，两种环境都能用）
+   * ==================================================================== */
+
+  var styleInjected = false;
+  function injectStyle() {
+    if (styleInjected) { return; }
+    styleInjected = true;
+    try {
+      var st = document.createElement("style");
+      st.id = "__qbPickStyle";
+      st.textContent =
+        ".qb-pick-btn{display:inline-flex;align-items:center;justify-content:center;" +
+          "width:22px;height:22px;padding:0;margin:0;flex:0 0 auto;cursor:pointer;" +
+          "border:1px solid currentColor;border-radius:6px;background:transparent;" +
+          "color:inherit;opacity:.45;line-height:1;transition:opacity .15s,background .15s;}" +
+        ".qb-pick-btn:hover{opacity:.9;background:rgba(127,127,127,.16);}" +
+        ".qb-pick-btn:disabled{opacity:.2;cursor:default;}" +
+        ".qb-pick-btn svg{width:14px;height:14px;display:block;pointer-events:none;}" +
+        ".qb-pick-toast{position:fixed;top:16px;right:16px;z-index:2147483647;display:flex;" +
+          "align-items:center;gap:10px;max-width:380px;padding:12px 16px;border-radius:10px;" +
+          "background:rgba(28,30,36,.96);color:#fff;font-size:13px;line-height:1.5;" +
+          "box-shadow:0 10px 30px rgba(0,0,0,.35);word-break:break-all;}" +
+        ".qb-pick-toast i{width:18px;height:18px;flex:0 0 auto;border-radius:50%;" +
+          "display:flex;align-items:center;justify-content:center;font-style:normal;" +
+          "font-size:12px;font-weight:700;}" +
+        ".qb-pick-toast.success i{background:#22c55e;}" +
+        ".qb-pick-toast.error i{background:#ef4444;}" +
+        ".qb-pick-toast.warning i{background:#f59e0b;}" +
+        ".qb-pick-toast.info i{background:#3b82f6;}" +
+        ".qb-pick-toast span{flex:1 1 auto;}";
+      (document.head || document.documentElement).appendChild(st);
+    } catch (e) {
+      debug("inject style failed", e);
+    }
+  }
+
+  function toast(type, message) {
+    try {
+      injectStyle();
+      var colors = { success: "#22c55e", error: "#ef4444", warning: "#f59e0b", info: "#3b82f6" };
+      var marks = { success: "✓", error: "✕", warning: "!", info: "i" };
+      var el = document.createElement("div");
+      el.className = "qb-pick-toast " + (colors[type] ? type : "info");
+      var icon = document.createElement("i");
+      icon.textContent = marks[type] || "i";
+      var text = document.createElement("span");
+      text.textContent = String(message === undefined ? "" : message);
+      el.appendChild(icon);
+      el.appendChild(text);
+      (document.body || document.documentElement).appendChild(el);
+      later(function () {
+        try { if (el.parentNode) { el.parentNode.removeChild(el); } } catch (e) {}
+      }, 3600);
+    } catch (e) {
+      debug("toast failed", e);
+    }
+  }
+
+  /* ======================================================================
+   * 2. 授权 URL 与回调解析
+   *
+   * 与 @trimjs/web-app 的 openAppAuth / parseAppAuthCallback 等价：
+   *   URL  = <origin>/app-auth/<route>?appName&state&redirectUri&directory&accept&sidebarGroup
+   *   回调 = 系统把 status / error / method / appName / state / path(JSON) 拼在 redirectUri 上
+   * 自己实现这两段，避免为了一个功能把整个 SDK 打进包。
+   * ==================================================================== */
+
+  function randomState() {
+    try {
+      var buf = new Uint8Array(16);
+      (window.crypto || window.msCrypto).getRandomValues(buf);
+      var out = "";
+      for (var i = 0; i < buf.length; i++) {
+        out += ("0" + buf[i].toString(16)).slice(-2);
+      }
+      return out;
+    } catch (e) {
+      return "s" + Date.now().toString(36) + Math.random().toString(36).slice(2, 10);
+    }
+  }
+
+  function buildAuthURL(method, params, state) {
+    params = params || {};
+    var route = AUTH_ROUTES[method] || AUTH_ROUTES.pickUserFile;
+    // 参数集合与 @trimjs/web-app 的 buildAppAuthUrl 保持一致（title/okText 只在
+    // 宿主直调时有用，授权路由不认，传了反而可能触发系统侧参数校验）。
+    var parts = [
+      "appName=" + encodeURIComponent(APP_NAME),
+      "state=" + encodeURIComponent(state || randomState()),
+      "redirectUri=" + encodeURIComponent(CALLBACK_PATH)
+    ];
+    if (params.directory) { parts.push("directory=true"); }
+    if (params.accept && params.accept.length) {
+      parts.push("accept=" + encodeURIComponent(params.accept.join(",")));
+    }
+    var groups = params.sidebarGroup && params.sidebarGroup.length ? params.sidebarGroup : SIDEBAR_GROUPS;
+    parts.push("sidebarGroup=" + encodeURIComponent(groups.join(",")));
+    return ORIGIN + "/app-auth/" + route + "?" + parts.join("&");
+  }
+
+  function parseAuthCallback(href) {
+    var out = { status: "", error: "", method: "", appName: "", state: "", path: null };
+    try {
+      var url = new URL(String(href || window.location.href), ORIGIN);
+      var q = url.searchParams;
+      out.status = q.get("status") || "";
+      out.error = q.get("error") || "";
+      out.method = q.get("method") || "";
+      out.appName = q.get("appName") || "";
+      out.state = q.get("state") || "";
+      var raw = q.get("path");
+      if (raw) {
+        var arr = JSON.parse(raw);
+        if (Object.prototype.toString.call(arr) === "[object Array]") {
+          var list = [];
+          for (var i = 0; i < arr.length; i++) {
+            if (typeof arr[i] === "string" && arr[i]) { list.push(arr[i]); }
+          }
+          out.path = list;
+        }
+      }
+    } catch (e) {
+      debug("parse callback failed", e);
+    }
+    return out;
+  }
+
+  /* ======================================================================
+   * 3. 两条选择通道
+   * ==================================================================== */
+
+  var pending = Object.create(null);
+  var activeAuth = null;
+  // 最近一次点击选择器的结果：diag() 会带出来，方便判断"点了没反应"卡在哪一步。
+  var lastPick = null;
+
+  // 同一时间只保留一个授权窗口：用户改点另一个字段时，旧请求按「取消」结束，
+  // 否则旧按钮会一直禁用到超时。
+  function cancelActiveAuth() {
+    var a = activeAuth;
+    if (!a) { return; }
+    activeAuth = null;
+    try {
+      if (a.win && !a.win.closed) { a.win.close(); }
+    } catch (e) {}
+    var entry = pending[a.state];
+    if (entry) {
+      delete pending[a.state];
+      entry.resolve(null);
+    }
+  }
+
+  // 回调页把结果 postMessage 回来；只认同源且 state 对得上的消息。
+  try {
+    window.addEventListener("message", function (ev) {
+      try {
+        if (ev.origin !== ORIGIN) { return; }
+        var data = ev.data;
+        if (!data || data.type !== "qb:pick" || typeof data.state !== "string") { return; }
+        var entry = pending[data.state];
+        if (!entry) { return; }
+        delete pending[data.state];
+        var paths = data.paths || [];
+        if (data.status === "success" && paths.length) {
+          entry.resolve(paths[0]);
+        } else {
+          if (data.status === "error" && data.error) {
+            toast("error", data.error === "access_denied" ? "没有获得该目录的授权" : ("授权失败：" + data.error));
+          }
+          entry.resolve(null);
+        }
+      } catch (e) {
+        debug("message handler failed", e);
+      }
+    });
+  } catch (e) {
+    debug("bind message listener failed", e);
+  }
+
+  // 宿主桥是否真的可用：不能只看 sdk.ready（shim 在没连上时也会置位），
+  // 用一次 getPlatformConfig 探测 —— 有回包说明 Penpal 通道活着，
+  // 否则点击时直接走授权路由，避免"点了没反应"地干等。
+  var hostProbe = { promise: null, ok: false, done: false };
+
+  function probeHost() {
+    if (hostProbe.promise) { return hostProbe.promise; }
+    hostProbe.promise = new Promise(function (resolve) {
+      function finish(ok) {
+        hostProbe.ok = ok;
+        hostProbe.done = true;
+        resolve(ok);
+      }
+      var sdk = HOST_FRAME ? window.__qbSdk : null;
+      if (!sdk) { finish(false); return; }
+      // 握手成功时 shim 已经拿到宿主方法表，直接看有没有 pickUserFile 最准；
+      // 不能再拿 getPlatformConfig 当探针 —— 老宿主可能不暴露它，会误判成"桥不通"。
+      try {
+        if (typeof sdk.has === "function" && sdk.has("pickUserFile")) { finish(true); return; }
+      } catch (e) {}
+      if (typeof sdk.getPlatformConfig !== "function") { finish(false); return; }
+      var settled = false;
+      var timer = setTimeout(function () {
+        if (settled) { return; }
+        settled = true;
+        debug("host probe timed out");
+        finish(false);
+      }, HOST_PROBE_WAIT);
+      try {
+        var p = sdk.getPlatformConfig();
+        if (!p || typeof p.then !== "function") {
+          clearTimeout(timer);
+          finish(false);
+          return;
+        }
+        p.then(function () {
+          if (settled) { return; }
+          settled = true;
+          clearTimeout(timer);
+          var hasMethod = true;
+          try { hasMethod = typeof sdk.has !== "function" || sdk.has("pickUserFile"); } catch (e) {}
+          debug("host probe ok, has pickUserFile =", hasMethod);
+          finish(hasMethod);
+        }, function (err) {
+          if (settled) { return; }
+          settled = true;
+          clearTimeout(timer);
+          debug("host probe failed", err);
+          finish(false);
+        });
+      } catch (e) {
+        clearTimeout(timer);
+        debug("host probe threw", e);
+        finish(false);
+      }
+    });
+    return hostProbe.promise;
+  }
+
+  // 宿主桥刚连上或断开时重新探测（shim 会广播 qb-sdk-ready）。
+  try {
+    window.addEventListener("qb-sdk-ready", function () {
+      // 首次握手完成：清掉旧结果，重新探测一次
+      hostProbe = { promise: null, ok: hostProbe.ok, done: false };
+      probeHost();
+    });
+  } catch (e) {}
+
+  // 独立标签页：弹出系统授权页，等回调页 postMessage。
+  function pickViaAuth(opts) {
+    return new Promise(function (resolve) {
+      cancelActiveAuth();
+      var state = randomState();
+      var url = buildAuthURL("pickUserFile", opts, state);
+      var win = null;
+      try {
+        win = window.open(url, "qbPickAuth", "width=780,height=660,menubar=no,toolbar=no,status=no");
+      } catch (e) {
+        debug("window.open failed", e);
+      }
+      if (!win) {
+        if (lastPick) { lastPick.reason = "popup-blocked"; }
+        toast("error", "浏览器拦截了目录选择窗口，请允许本站弹出窗口后重试");
+        resolve(null);
+        return;
+      }
+      activeAuth = { state: state, win: win };
+      var timer = null;
+      var poll = null;
+      function cleanup() {
+        if (timer) { clearTimeout(timer); timer = null; }
+        if (poll) { clearInterval(poll); poll = null; }
+        delete pending[state];
+        if (activeAuth && activeAuth.state === state) { activeAuth = null; }
+      }
+      pending[state] = {
+        resolve: function (path) {
+          cleanup();
+          resolve(path);
+        }
+      };
+      timer = setTimeout(function () {
+        if (pending[state]) {
+          delete pending[state];
+          cleanup();
+          toast("warning", "目录选择超时，请重试");
+          resolve(null);
+        }
+      }, PICK_TIMEOUT);
+      // 用户直接关掉授权窗口 = 取消：不弹错误，只清理。
+      poll = setInterval(function () {
+        var closed = false;
+        try { closed = !!win.closed; } catch (e) { closed = true; }
+        if (!closed) { return; }
+        if (!pending[state]) { return; }
+        delete pending[state];
+        cleanup();
+        resolve(null);
+      }, 700);
+    });
+  }
+
+  // iframe：直接调宿主 JS SDK。返回 '__NO_HOST__' 表示桥不可用，由调用方回退到授权路由。
+  function pickViaHost(opts) {
+    return new Promise(function (resolve) {
+      var started = false;
+      function run() {
+        if (started) { return; }
+        started = true;
+        var sdk = window.__qbSdk;
+        if (!sdk || typeof sdk.pickUserFile !== "function") {
+          resolve("__NO_HOST__");
+          return;
+        }
+        var settled = false;
+        var timer = setTimeout(function () {
+          if (settled) { return; }
+          settled = true;
+          hostProbe.ok = false;
+          hostProbe.promise = Promise.resolve(false);
+          toast("error", "宿主文件选择器没有响应，下次点击会改用授权窗口");
+          resolve(null);
+        }, PICK_TIMEOUT);
+        try {
+          sdk.pickUserFile(opts).then(function (res) {
+            if (settled) { return; }
+            settled = true;
+            clearTimeout(timer);
+            resolve(normalizeHostResult(res));
+          }, function (err) {
+            if (settled) { return; }
+            settled = true;
+            clearTimeout(timer);
+            var msg = (err && err.message) || "";
+            if (/cancel/i.test(msg)) {
+              resolve(null);
+            } else {
+              // 调用失败说明桥不可用（方法没暴露/宿主拒绝），下次直接走授权路由：
+              // 同时把缓存的 promise 换成 false，否则 pick() 还会拿到旧的 true。
+              hostProbe.ok = false;
+              hostProbe.promise = Promise.resolve(false);
+              if (lastPick) { lastPick.reason = "host-error"; lastPick.error = msg; }
+              toast("error", "打开文件选择器失败：" + (msg || "未知错误"));
+              resolve(null);
+            }
+          });
+        } catch (e) {
+          if (settled) { return; }
+          settled = true;
+          clearTimeout(timer);
+          debug("pickUserFile threw", e);
+          resolve("__NO_HOST__");
+        }
+      }
+
+      var sdk = window.__qbSdk;
+      if (sdk && sdk.ready) { run(); return; }
+      var fired = false;
+      function onReady() {
+        if (fired) { return; }
+        fired = true;
+        try { window.removeEventListener("qb-sdk-ready", onReady); } catch (e) {}
+        run();
+      }
+      try { window.addEventListener("qb-sdk-ready", onReady); } catch (e) {}
+      later(onReady, HOST_READY_WAIT);
+    });
+  }
+
+  // 把宿主返回的各种形状统一成「路径字符串或 null」。
+  function normalizeHostResult(res) {
+    var list = null;
+    if (Object.prototype.toString.call(res) === "[object Array]") {
+      list = res;
+    } else if (res && Object.prototype.toString.call(res.data) === "[object Array]") {
+      list = res.data;
+    } else if (res && typeof res.data === "string") {
+      list = [res.data];
+    } else if (res && Object.prototype.toString.call(res.paths) === "[object Array]") {
+      list = res.paths;
+    } else if (res && typeof res.path === "string") {
+      list = [res.path];
+    }
+    if (!list || !list.length) {
+      if (res && res.msg) {
+        toast("warning", res.msg);
+      } else if (res && typeof res.code === "number" && res.code !== 0) {
+        toast("warning", "未选择目录");
+      }
+      return null;
+    }
+    return String(list[0]);
+  }
+
+  // 统一入口：目录 / 文件；自动选择通道。
+  function pick(opts) {
+    opts = opts || {};
+    var request = {
+      directory: opts.directory !== false,
+      multiple: false,
+      title: opts.title || (opts.directory !== false ? "选择目录" : "选择文件"),
+      okText: opts.okText || "确定"
+    };
+    if (opts.accept && opts.accept.length) { request.accept = opts.accept; }
+
+    lastPick = {
+      at: Date.now(),
+      channel: HOST_FRAME ? "host" : "auth",
+      directory: request.directory !== false,
+      stage: "started"
+    };
+
+    if (!UNDER_GATEWAY) {
+      debug("not under gateway prefix, picker disabled");
+      lastPick.stage = "disabled";
+      return Promise.resolve(null);
+    }
+    if (HOST_FRAME) {
+      return probeHost().then(function (ok) {
+        // hostProbe.ok 是"当前是否可用"的活标记：宿主调用失败后会被置 false，
+        // 但 promise 缓存仍是 true，必须同时看这个标记，否则会一直走失败通道。
+        if (!ok || !hostProbe.ok) {
+          // 宿主桥不通：用授权路由，两条路至少有一条能出选择器
+          lastPick.channel = "auth";
+          lastPick.reason = "host-probe-failed";
+          return pickViaAuth(request);
+        }
+        return pickViaHost(request).then(function (path) {
+          if (path === "__NO_HOST__") {
+            lastPick.channel = "auth";
+            lastPick.reason = "no-host-method";
+            return pickViaAuth(request);
+          }
+          return path;
+        });
+      }).then(finishPick);
+    }
+    lastPick.channel = "auth";
+    return pickViaAuth(request).then(finishPick);
+  }
+
+  // 收尾时把结果写进 lastPick，diag() 里能直接看到最后一次点击停在哪一步。
+  function finishPick(path) {
+    lastPick.finishedAt = Date.now();
+    lastPick.path = path || "";
+    lastPick.stage = path ? "done" : "cancelled";
+    return path;
+  }
+
+  /* ======================================================================
+   * 4. 回填输入框 + 语义路径提示
+   * ==================================================================== */
+
+  function setInputValue(input, value) {
+    try {
+      // 走原型上的 setter：部分框架会在实例上拦截 value 属性，直接赋值可能不触发同步。
+      var proto = Object.getPrototypeOf(input);
+      var desc = proto && Object.getOwnPropertyDescriptor(proto, "value");
+      if (desc && typeof desc.set === "function") {
+        desc.set.call(input, value);
+      } else {
+        input.value = value;
+      }
+    } catch (e) {
+      try { input.value = value; } catch (e2) {}
+    }
+    fire(input, "input");
+    fire(input, "change");
+  }
+
+  function fire(el, type) {
+    try {
+      var ev = document.createEvent("HTMLEvents");
+      ev.initEvent(type, true, false);
+      el.dispatchEvent(ev);
+    } catch (e) {
+      debug("dispatch " + type + " failed", e);
+    }
+  }
+
+  // Vuetify 的 combobox 填完后菜单可能还开着，补一次 Esc + blur 收尾。
+  function closeMenu(input) {
+    try {
+      if (typeof window.KeyboardEvent === "function") {
+        var ev = new window.KeyboardEvent("keydown", {
+          key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true
+        });
+        input.dispatchEvent(ev);
+      }
+    } catch (e) {}
+    try { input.blur(); } catch (e) {}
+  }
+
+  // 用网关的 convertPath 把 /vol1/... 换成用户看得懂的语义路径；失败就退回原路径。
+  function displayPath(path) {
+    return new Promise(function (resolve) {
+      var settled = false;
+      var timer = setTimeout(function () {
+        if (settled) { return; }
+        settled = true;
+        resolve(path);
+      }, 1200);
+      function finish(v) {
+        if (settled) { return; }
+        settled = true;
+        clearTimeout(timer);
+        resolve(v || path);
+      }
+      try {
+        window.fetch(PREFIX + "/api/convert-path", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Qbt-Token": window.__qbtToken || ""
+          },
+          body: JSON.stringify({ path: path })
+        }).then(function (r) { return r.json(); }).then(function (d) {
+          finish(d && d.success ? d.displayPath : path);
+        }, function () {
+          finish(path);
+        });
+      } catch (e) {
+        finish(path);
+      }
+    });
+  }
+
+  function announcePicked(path) {
+    displayPath(path).then(function (shown) {
+      toast("success", "已选择：" + shown);
+    });
+  }
+
+  /* ======================================================================
+   * 5. 按钮与字段装饰
+   * ==================================================================== */
+
+  var FOLDER_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" ' +
+    'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+    '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+
+  var MIME_TITLE = {
+    dir: "选择目录（fnOS 文件选择器）",
+    file: "选择文件（fnOS 文件选择器）",
+    "file-create": "选择目录并补充文件名（fnOS 文件选择器）"
+  };
+
+  function makeButton(mode, input, apply) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "qb-pick-btn";
+    btn.setAttribute("data-qb-pick-btn", "1");
+    btn.title = MIME_TITLE[mode] || MIME_TITLE.dir;
+    btn.innerHTML = FOLDER_SVG;
+    btn.addEventListener("click", function (ev) {
+      try {
+        if (ev && ev.preventDefault) { ev.preventDefault(); }
+        if (ev && ev.stopPropagation) { ev.stopPropagation(); }
+      } catch (e) {}
+      if (btn.disabled) { return; }
+      var request;
+      if (mode === "dir") {
+        request = { directory: true, title: "选择目录" };
+      } else if (mode === "file-create") {
+        request = { directory: true, title: "选择输出目录" };
+      } else {
+        request = { directory: false, title: "选择文件" };
+      }
+      btn.disabled = true;
+      pick(request).then(function (picked) {
+        btn.disabled = false;
+        if (!picked) { return; }
+        if (mode === "file-create") {
+          var current = String(input.value || "");
+          var base = "";
+          var m = /[^\/\\]+\.torrent$/i.exec(current);
+          if (m) { base = m[0]; }
+          var dirPath = picked.replace(/[\/\\]+$/, "");
+          if (base) {
+            var full = dirPath + "/" + base;
+            apply(full);
+            // 提示要显示真正写进框里的文件路径，而不是选中的目录
+            announcePicked(full);
+          } else {
+            // 只选到目录：把目录填进去并提示补文件名，校验规则会引导用户补 .torrent
+            apply(dirPath + "/");
+            toast("info", "已填入选中的目录，请在末尾补充 .torrent 文件名");
+          }
+          return;
+        }
+        apply(picked);
+        announcePicked(picked);
+      }).catch(function (e) {
+        btn.disabled = false;
+        debug("pick failed", e);
+        toast("error", "选择失败，请重试");
+      });
+    });
+    return btn;
+  }
+
+  // 原生 WebUI：把输入框和按钮放进一个 flex 容器。
+  // 只移动一层父级，input 的 id/class/事件监听都不变，qB 自己的 pathAutofill
+  // 仍能按 class 找到它；容器宽度按输入框原来的占宽自适应。
+  var nativeWrapped = [];
+
+  function wrapNativeInput(input, btn) {
+    try {
+      if (input.parentNode && input.parentNode.getAttribute &&
+          input.parentNode.getAttribute("data-qb-pick-wrap") === "1") {
+        input.parentNode.appendChild(btn);
+        return;
+      }
+      var wrap = document.createElement("span");
+      wrap.setAttribute("data-qb-pick-wrap", "1");
+      var rect = input.getBoundingClientRect ? input.getBoundingClientRect() : null;
+      var parentRect = input.parentNode && input.parentNode.getBoundingClientRect
+        ? input.parentNode.getBoundingClientRect() : null;
+      var fullWidth = !!(rect && parentRect && rect.width >= Math.max(140, parentRect.width - 8));
+      wrap.style.cssText = fullWidth
+        ? "display:flex;align-items:center;gap:4px;width:100%;min-width:0;"
+        : "display:inline-flex;align-items:center;gap:4px;max-width:100%;vertical-align:middle;";
+      if (fullWidth) {
+        wrap.setAttribute("data-qb-pick-full", "1");
+        input.style.flex = "1 1 auto";
+        input.style.minWidth = "0";
+      }
+      input.parentNode.insertBefore(wrap, input);
+      wrap.appendChild(input);
+      wrap.appendChild(btn);
+      nativeWrapped.push(input);
+    } catch (e) {
+      debug("wrap native input failed", e);
+    }
+  }
+
+  // 首次挂载时如果字段在隐藏的页签里，量不到宽度会按"内联"处理；等它显示出来
+  // 再重新量一次，宽度占满一行的字段升级成 flex 布局（否则输入框会被压窄）。
+  function refreshNativeWrap(input) {
+    try {
+      var wrap = input.parentNode;
+      if (!wrap || !wrap.getAttribute || wrap.getAttribute("data-qb-pick-wrap") !== "1") { return; }
+      if (wrap.getAttribute("data-qb-pick-full") === "1") { return; }
+      if (input.offsetParent === null) { return; }
+      var rect = input.getBoundingClientRect ? input.getBoundingClientRect() : null;
+      var parentRect = wrap.parentNode && wrap.parentNode.getBoundingClientRect
+        ? wrap.parentNode.getBoundingClientRect() : null;
+      if (rect && parentRect && rect.width >= Math.max(140, parentRect.width - 8)) {
+        wrap.setAttribute("data-qb-pick-full", "1");
+        wrap.style.cssText = "display:flex;align-items:center;gap:4px;width:100%;min-width:0;";
+        input.style.flex = "1 1 auto";
+        input.style.minWidth = "0";
+      }
+    } catch (e) {}
+  }
+
+  function nativeMode(input) {
+    if (input.className && String(input.className).indexOf("pathFile") >= 0) {
+      return "file";
+    }
+    return "dir";
+  }
+
+  // 「自动从此处添加 torrent」的保存位置格子：qB 把 select 和 input 都绝对定位
+  // 叠在同一个 22px 容器里，input 通过 hidden 属性切换显示。
+  // 这里不能把输入框包进 flex 容器（会把按钮挤到左边盖住"默认保存位置"文字），
+  // 而是把按钮绝对定位在格子右端，并跟随 input 的显示状态。
+  var watchedSyncs = [];
+
+  function decorateWatchedBox(input, box, btn) {
+    btn.style.position = "absolute";
+    btn.style.right = "0";
+    btn.style.top = "0";
+    btn.style.width = "20px";
+    btn.style.height = "20px";
+    btn.style.zIndex = "3";
+    btn.style.border = "none";
+    btn.style.borderRadius = "3px";
+    // qB 的下拉框默认 158px 占满整个 160px 格子，按钮如果直接压在右端会
+    // 盖住下拉箭头，看起来像"被下拉遮挡"。这里把下拉框和输入框都缩到
+    // 100% - 22px，右上角留出固定一格给按钮：按钮就落在下拉文字之后、
+    // 不再和箭头重叠。
+    try {
+      var select = box.querySelector ? box.querySelector("select") : null;
+      if (select) { select.style.width = "calc(100% - 22px)"; }
+    } catch (e) {}
+    try { input.style.width = "calc(100% - 22px)"; } catch (e) {}
+    box.appendChild(btn);
+    syncWatchedVisibility(btn, input);
+    try {
+      box.addEventListener("change", function () { syncWatchedVisibility(btn, input); });
+    } catch (e) {}
+    watchedSyncs.push(function () { syncWatchedVisibility(btn, input); });
+  }
+
+  function syncWatchedVisibility(btn, input) {
+    try {
+      btn.style.display = input.hidden ? "none" : "";
+    } catch (e) {}
+  }
+
+  function decorateNativeInput(input) {
+    try {
+      if (!input || input.nodeType !== 1) { return; }
+      if (input.getAttribute("data-qb-pick") === "1") {
+        // 页面重渲染可能把包装容器/按钮一起换掉，标记还在时先确认按钮仍然存在。
+        // 普通字段按钮在包装层里，监视文件夹格子里按钮直接在父容器里，两者都是 parentNode。
+        var parent = input.parentNode;
+        var alive = !!(parent && parent.querySelector && parent.querySelector("button.qb-pick-btn"));
+        if (alive) { return; }
+        input.removeAttribute("data-qb-pick");
+      }
+      if (EXCLUDED_IDS[input.id]) { return; }
+      var type = String(input.type || "text").toLowerCase();
+      if (type !== "text" && type !== "search" && type !== "url" && type !== "email") { return; }
+      // 禁用的字段照样挂按钮：程序化回填不依赖用户输入，勾不勾"启用"都能先选好目录。
+      var mode = nativeMode(input);
+      var box = input.parentNode;
+      var watchedBox = !!(box && box.classList && box.classList.contains("select-watched-folder-editable"));
+      // 显式 hidden 的普通字段等它显示出来再挂（change/属性变更会触发重扫），
+      // 否则会在页面上留下一个孤立按钮。
+      if (!watchedBox && input.hidden) { return; }
+      input.setAttribute("data-qb-pick", "1");
+      var btn = makeButton(mode, input, function (value) {
+        setInputValue(input, value);
+        closeMenu(input);
+      });
+      if (watchedBox) {
+        decorateWatchedBox(input, box, btn);
+      } else {
+        wrapNativeInput(input, btn);
+      }
+      debug("decorated native input", input.id || input.className);
+    } catch (e) {
+      debug("decorate native input failed", e);
+    }
+  }
+
+  function scanNative(root) {
+    try {
+      var nodes = (root || document).querySelectorAll(
+        "input.pathDirectory,input.pathFile,input[id^='text_watch_'],input[id^='cb_watch_txt_']"
+      );
+      for (var i = 0; i < nodes.length; i++) { decorateNativeInput(nodes[i]); }
+      for (var j = 0; j < nativeWrapped.length; j++) { refreshNativeWrap(nativeWrapped[j]); }
+    } catch (e) {
+      debug("scan native failed", e);
+    }
+  }
+
+  /* ---------------- VueTorrent ---------------- */
+
+  var vuePass = 0;
+  var vueTimer = null;
+  var vueLastRun = 0;
+
+  function walkVNode(node, out, depth, pass, inMoveDialog) {
+    if (!node || typeof node !== "object" || depth > 120) { return; }
+    if (node.__qbPickPass === pass) { return; }
+    try { node.__qbPickPass = pass; } catch (e) {}
+    vueStats.visited++;
+
+    var type = node.type;
+    var typeName = type && (type.__name || type.name);
+    var isPathField = typeName === "ServerPathField";
+    var isMoveDialog = typeName === "MoveTorrentDialog";
+    var historyKey = node.props && (node.props["history-key"] || node.props.historyKey);
+    if (isPathField) {
+      out.push(node);
+    } else if (historyKey && inMoveDialog) {
+      // 「移动种子」的 newPath 不是 ServerPathField，只是普通 HistoryField；
+      // 但其它带 history-key 的字段（搜索框、批量重命名的正则/目标名、Cookie）
+      // 也是 HistoryField，必须靠祖先对话框区分，否则会给搜索框挂出目录按钮。
+      out.push(node);
+    }
+
+    var childCtx = inMoveDialog || isMoveDialog;
+    var children = node.children;
+    if (Object.prototype.toString.call(children) === "[object Array]") {
+      for (var i = 0; i < children.length; i++) { walkVNode(children[i], out, depth + 1, pass, childCtx); }
+    } else if (children && typeof children === "object") {
+      for (var k in children) {
+        try { walkVNode(children[k], out, depth + 1, pass, childCtx); } catch (e) {}
+      }
+    }
+    if (node.component) { walkVNode(node.component.subTree, out, depth + 1, pass, childCtx); }
+    if (node.suspense) { walkVNode(node.suspense.activeBranch, out, depth + 1, pass, childCtx); }
+    if (Object.prototype.toString.call(node.dynamicChildren) === "[object Array]") {
+      for (var d = 0; d < node.dynamicChildren.length; d++) {
+        walkVNode(node.dynamicChildren[d], out, depth + 1, pass, childCtx);
+      }
+    }
+  }
+
+  // 判断「这个 ServerPathField 是不是要新建文件的字段」：
+  // 创建种子对话框的输出文件字段，校验规则里必然出现 .torrent 后缀检查。
+  function vueFieldMode(vnode) {
+    try {
+      var rules = vnode.props && vnode.props.rules;
+      if (Object.prototype.toString.call(rules) === "[object Array]") {
+        for (var i = 0; i < rules.length; i++) {
+          if (String(rules[i]).indexOf(".torrent") >= 0) { return "file-create"; }
+        }
+      }
+    } catch (e) {}
+    return "dir";
+  }
+
+  function decorateVueField(vnode) {
+    try {
+      var el = vnode.el;
+      if (!el || el.nodeType !== 1 || !el.isConnected) { vueStats.skipped++; return; }
+      if (el.getAttribute("data-qb-pick") === "vue") {
+        // Vuetify 可能重新渲染 append-inner 而丢掉按钮，标记还在就复查一次
+        if (el.querySelector("button.qb-pick-btn")) { return; }
+        el.removeAttribute("data-qb-pick");
+      }
+      var input = el.querySelector ? el.querySelector("input") : null;
+      if (!input) { vueStats.skipped++; return; }
+      var mode = vueFieldMode(vnode);
+      var component = vnode.component || null;
+      el.setAttribute("data-qb-pick", "vue");
+      vueStats.decorated++;
+      var btn = makeButton(mode, input, function (value) {
+        // 首选组件 emit：直接走 v-model，中文路径/特殊字符都不会被鼠标事件干扰。
+        var emitted = false;
+        if (component && typeof component.emit === "function") {
+          try {
+            component.emit("update:modelValue", value);
+            emitted = true;
+          } catch (e) {
+            debug("component emit failed", e);
+          }
+        }
+        if (!emitted) { setInputValue(input, value); }
+        closeMenu(input);
+      });
+
+      var appendInner = el.querySelector ? el.querySelector(".v-field__append-inner") : null;
+      if (appendInner) {
+        appendInner.insertBefore(btn, appendInner.firstChild);
+      } else {
+        var field = (el.querySelector && el.querySelector(".v-field")) || el;
+        try { field.style.position = field.style.position || "relative"; } catch (e) {}
+        btn.style.position = "absolute";
+        btn.style.right = "36px";
+        btn.style.top = "50%";
+        btn.style.transform = "translateY(-50%)";
+        btn.style.zIndex = "3";
+        field.appendChild(btn);
+        var inputWrap = field.querySelector ? field.querySelector(".v-field__input") : null;
+        if (inputWrap) { inputWrap.style.paddingRight = "68px"; }
+      }
+    } catch (e) {
+      debug("decorate vue field failed", e);
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // DOM 兜底：上游改版（组件改名/重构）导致组件树匹配不到时的保险
+  // ---------------------------------------------------------------------
+  // 判定只看两件事：可见标签是不是路径语义，或「combobox 的当前值就是个绝对路径」。
+  // 这样搜索框、分类框、标签框都不会被误挂目录按钮。
+  var PATH_LABEL_RE = /(路径|目录|文件夹|位置|保存到|复制到|path|folder|directory|location|destination|chemin|ruta|caminho|pfad|percorso|パス|フォルダ|ディレクトリ|경로|폴더|путь|папка|ścieżka|útvonal|cesta|cale)/i;
+  // 「将 .torrent 文件复制到」这类标签不含"路径/位置"，但语义就是目录字段
+  var TORRENT_COPY_RE = /(复制|複製|copy)[^]{0,24}(\.torrent)|(\.torrent)[^]{0,24}(复制|複製|copy)/i;
+  // 「已创建的种子文件目标位置」是**要写出文件的路径**，选目录后要补文件名
+  var FILE_PATH_RE = /(文件[^]{0,6}(位置|路径)|(位置|路径)[^]{0,6}文件)/;
+
+  function looksLikeServerPath(v) {
+    // 至少两段才算路径：/vol1/1000/x 是路径，搜索框里手打的 "/foo" 不算
+    return /^\/[^\/]+\/./.test(v) || /^[A-Za-z]:\\[^\\]+/.test(v);
+  }
+
+  function fieldLabel(field) {
+    var labelEl = field.querySelector ? field.querySelector(".v-label") : null;
+    var text = labelEl ? labelEl.textContent : "";
+    if (!text) {
+      var wrap = field.closest ? field.closest(".v-input") : null;
+      labelEl = wrap ? wrap.querySelector(".v-label") : null;
+      text = labelEl ? labelEl.textContent : "";
+    }
+    return String(text || "");
+  }
+
+  // 「当…更改时」这类行为下拉框也是 .v-field + 标签，标签里可能就带"保存路径"，
+  // 但它们不是路径输入框：Vuetify 的 v-select 输入是只读的（且根节点带 v-select 类）。
+  // 两种特征都排除，避免给这些下拉框挂上目录按钮。
+  function isSelectLike(field, input) {
+    try {
+      if (input && input.readOnly) { return true; }
+      var root = field.closest ? field.closest(".v-input") : null;
+      if (root && root.classList &&
+        root.classList.contains("v-select") &&
+        !root.classList.contains("v-combobox") &&
+        !root.classList.contains("v-autocomplete")) {
+        return true;
+      }
+    } catch (e) {}
+    return false;
+  }
+
+  // 一个字段是不是「路径输入框」：下拉框直接排除，再看标签/值。
+  function isPathLikeField(field, input) {
+    if (isSelectLike(field, input)) { return false; }
+    var label = fieldLabel(field);
+    return PATH_LABEL_RE.test(label) || TORRENT_COPY_RE.test(label) ||
+      (input && input.getAttribute("role") === "combobox" && looksLikeServerPath(String(input.value || "")));
+  }
+
+  // 供 diag() 使用：即使没挂按钮，也能看出当前页面有几个「像路径框」的字段。
+  function countLabelPathFields() {
+    var n = 0;
+    try {
+      var fields = document.querySelectorAll(".v-field");
+      for (var i = 0; i < fields.length; i++) {
+        if (isPathLikeField(fields[i], fields[i].querySelector("input"))) { n++; }
+      }
+    } catch (e) {}
+    return n;
+  }
+
+  function decorateVueFieldDom(root, field, input, mode) {
+    var btn = makeButton(mode, input, function (value) {
+      setInputValue(input, value);
+      closeMenu(input);
+    });
+    var appendInner = field.querySelector(".v-field__append-inner");
+    if (appendInner) {
+      appendInner.insertBefore(btn, appendInner.firstChild);
+    } else {
+      try { field.style.position = field.style.position || "relative"; } catch (e) {}
+      btn.style.position = "absolute";
+      btn.style.right = "36px";
+      btn.style.top = "50%";
+      btn.style.transform = "translateY(-50%)";
+      btn.style.zIndex = "3";
+      field.appendChild(btn);
+    }
+    root.setAttribute("data-qb-pick", "vue");
+    vueStats.labelFallback++;
+  }
+
+  function decorateVueByLabels() {
+    try {
+      var fields = document.querySelectorAll(".v-field");
+      for (var i = 0; i < fields.length; i++) {
+        var field = fields[i];
+        var marked = field.closest ? field.closest("[data-qb-pick]") : null;
+        if (marked) {
+          // 已挂过：但 Vuetify 重渲染可能把 append-inner 里的按钮丢掉，
+          // 兜底路径没有组件 vnode 可以复查，这里自己确认一次，丢了就补。
+          if (marked.querySelector("button.qb-pick-btn")) { continue; }
+          marked.removeAttribute("data-qb-pick");
+        }
+        var input = field.querySelector("input");
+        if (!input) { continue; }
+        if (!isPathLikeField(field, input)) { continue; }
+        var label = fieldLabel(field);
+        var mode = FILE_PATH_RE.test(label) && !TORRENT_COPY_RE.test(label) ? "file-create" : "dir";
+        var root = (field.closest && field.closest(".v-input")) || field;
+        if (root.getAttribute("data-qb-pick") === "vue") { continue; }
+        decorateVueFieldDom(root, field, input, mode);
+      }
+    } catch (e) {
+      debug("label fallback failed", e);
+    }
+  }
+
+  // Vue 3 生产版 app.mount() 不会写 app._instance（只有 dev 版给 devtools 用，
+  // 那一步在 prod bundle 里被裁掉了），根 vnode 只挂在容器的 _vnode 上。
+  // 因此生产环境必须从 app._container._vnode 取根组件，否则整棵组件树都拿不到。
+  function vueRootVNode(appEl, app) {
+    try {
+      if (app && app._instance && app._instance.subTree) { return app._instance.subTree; }
+    } catch (e) {}
+    try {
+      var container = (app && app._container) || appEl;
+      return (container && container._vnode) || null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  // 每次遍历的统计，diag() 里能看到组件树里到底有什么、卡在哪一步。
+  var vueStats = { visited: 0, candidates: 0, decorated: 0, skipped: 0, labelFallback: 0 };
+  var lastVueWalk = null;
+
+  function walkVueTorrent() {
+    try {
+      var appEl = document.getElementById("app");
+      if (!appEl) { return; }
+      var app = appEl.__vue_app__;
+      var root = vueRootVNode(appEl, app);
+      if (!root) { return; }
+      vueStats = { visited: 0, candidates: 0, decorated: 0, skipped: 0, labelFallback: 0 };
+      var found = [];
+      walkVNode(root, found, 0, ++vuePass, false);
+      vueStats.candidates = found.length;
+      for (var i = 0; i < found.length; i++) { decorateVueField(found[i]); }
+      // 组件树没命中（上游改名/重构）时再走 DOM 兜底：
+      // 放在树遍历之后，保证优先用组件 emit 回填而不是 DOM 事件。
+      decorateVueByLabels();
+      // 统计放在兜底之后，labelFallback 才是真实值
+      lastVueWalk = {
+        at: Date.now(),
+        visited: vueStats.visited,
+        candidates: found.length,
+        decorated: vueStats.decorated,
+        skipped: vueStats.skipped,
+        labelFallback: vueStats.labelFallback
+      };
+      if (found.length) { debug("vue path fields found", found.length); }
+    } catch (e) {
+      debug("walk vue failed", e);
+    }
+  }
+
+  function scheduleVueWalk() {
+    if (vueTimer) { return; }
+    var wait = Math.max(0, VUE_WALK_MIN_GAP - (Date.now() - vueLastRun));
+    vueTimer = setTimeout(function () {
+      vueTimer = null;
+      vueLastRun = Date.now();
+      walkVueTorrent();
+    }, wait);
+  }
+
+  /* ======================================================================
+   * 6. 启动：两种 UI 的扫描 / 监听
+   * ==================================================================== */
+
+  var scanTimer = null;
+
+  function scanAll() {
+    scanNative(document);
+    for (var i = 0; i < watchedSyncs.length; i++) {
+      try { watchedSyncs[i](); } catch (e) {}
+    }
+    scheduleVueWalk();
+  }
+
+  function scheduleScan() {
+    if (scanTimer) { return; }
+    scanTimer = setTimeout(function () {
+      scanTimer = null;
+      scanAll();
+    }, SCAN_DELAY);
+  }
+
+  // 诊断信息：VueTorrent 里看不到按钮时，先在控制台跑 __qbPick.diag() 定位。
+  function diag() {
+    var appEl = document.getElementById("app");
+    var app = appEl && appEl.__vue_app__;
+    return {
+      version: "1.0.0",
+      iframe: IS_IFRAME,
+      hostFrame: HOST_FRAME,
+      underGateway: UNDER_GATEWAY,
+      hostProbeDone: hostProbe.done,
+      hostProbeOk: hostProbe.ok,
+      sdk: !!window.__qbSdk,
+      sdkReady: !!(window.__qbSdk && window.__qbSdk.ready),
+      app: !!appEl,
+      vueApp: !!app,
+      vueRootVNode: !!vueRootVNode(appEl, app),
+      vFields: document.querySelectorAll(".v-field").length,
+      decorated: document.querySelectorAll("[data-qb-pick]").length,
+      nativePathInputs: document.querySelectorAll("input.pathDirectory,input.pathFile").length,
+      hostMethods: (function () {
+        try {
+          return window.__qbSdk && typeof window.__qbSdk.getMethods === "function"
+            ? window.__qbSdk.getMethods() : null;
+        } catch (e) { return null; }
+      })(),
+      labelMatches: countLabelPathFields(),
+      vueWalk: lastVueWalk,
+      lastPick: lastPick,
+      url: window.location.href
+    };
+  }
+
+  function start() {
+    if (!UNDER_GATEWAY) {
+      debug("not served through the fnOS gateway, picker disabled");
+      return;
+    }
+    injectStyle();
+    scanAll();
+    walkVueTorrent();
+    probeHost();
+    // 授权回调页在拿不到 opener 时会把结果暂存，这里补一次提示（不自动填，避免填错字段）
+    try {
+      var last = window.sessionStorage.getItem("qbPickLastResult");
+      if (last) {
+        window.sessionStorage.removeItem("qbPickLastResult");
+        var parsed = JSON.parse(last);
+        if (parsed && parsed.paths && parsed.paths.length) {
+          toast("info", "上次选择的目录：" + parsed.paths[0]);
+        }
+      }
+    } catch (e) {}
+    try {
+      var mo = new MutationObserver(function () { scheduleScan(); });
+      mo.observe(document.documentElement, {
+        childList: true,
+        subtree: true,
+        // 原生 UI 的「其他保存位置」输入框靠 hidden 属性切换显示，必须跟着重扫
+        attributes: true,
+        attributeFilter: ["hidden", "disabled"]
+      });
+    } catch (e) {
+      debug("MutationObserver unavailable", e);
+    }
+    // 页签切换/对话框打开不一定有 DOM 结构变化，用交互事件兜底
+    try {
+      document.addEventListener("change", scheduleScan, true);
+      document.addEventListener("focusin", function () {
+        scheduleScan();
+        scheduleVueWalk();
+      }, true);
+      document.addEventListener("click", function () { scheduleVueWalk(); }, true);
+    } catch (e) {}
+    // 兜底轮询：某些弹窗/页签切换不会触发我们关心的 DOM 结构变化
+    setInterval(scheduleScan, 6000);
+    // 5 秒后打一行状态：DevTools 控制台会合并显示所有 frame 的日志，
+    // 不切执行上下文也能看到按钮到底挂没挂、Vue 根 vnode 拿没拿到。
+    later(function () {
+      try {
+        var d = diag();
+        if (window.console && console.info) {
+          console.info("[qb-pick] state", {
+            decorated: d.decorated,
+            vFields: d.vFields,
+            nativePathInputs: d.nativePathInputs,
+            vueApp: d.vueApp,
+            vueRootVNode: d.vueRootVNode,
+            hostFrame: d.hostFrame,
+            hostProbeDone: d.hostProbeDone,
+            hostProbeOk: d.hostProbeOk
+          });
+        }
+      } catch (e) {}
+    }, 5000);
+    if (DEBUG) {
+      later(function () {
+        debug("diag", diag());
+      }, 8000);
+    }
+  }
+
+  /* ======================================================================
+   * 7. 对外 API
+   * ==================================================================== */
+
+  // 标题栏「选择下载目录」按钮走这里：选择 + 直接写 qBittorrent 配置并刷新。
+  function pickIntoDefault() {
+    return pick({ directory: true, title: "选择下载目录", okText: "确认选择" }).then(function (path) {
+      if (!path) { return null; }
+      return window.fetch(PREFIX + "/api/set-save-path", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Qbt-Token": window.__qbtToken || ""
+        },
+        body: JSON.stringify({ path: path })
+      }).then(function (r) { return r.json(); }).then(function (res) {
+        if (res && res.success) {
+          if (res.applied) {
+            toast("success", "下载目录已设置为：" + path);
+            try { sessionStorage.setItem("qbSavePathChanged", "1"); } catch (e) {}
+            setTimeout(function () { window.location.reload(); }, 1200);
+          } else {
+            toast("success", "配置已保存，请重启应用后生效");
+          }
+        } else {
+          toast("error", "设置失败：" + ((res && res.error) || "未知错误"));
+        }
+        return path;
+      }).catch(function (e) {
+        debug("set-save-path failed", e);
+        toast("error", "设置失败，网络错误");
+        return null;
+      });
+    });
+  }
+
+  window.__qbPickAuth = {
+    buildURL: buildAuthURL,
+    parse: parseAuthCallback,
+    open: function (method, params, options) {
+      var state = randomState();
+      var url = buildAuthURL(method, params, state);
+      var opts = options || {};
+      var target = opts.target || "_blank";
+      try {
+        window.open(url, target === "_self" ? "_self" : "qbPickAuth",
+          opts.features || "width=780,height=660,menubar=no,toolbar=no");
+      } catch (e) {
+        debug("openAppAuth failed", e);
+      }
+      return Promise.resolve(url);
+    }
+  };
+
+  window.__qbPick = {
+    pick: pick,
+    pickDirectory: function (o) { o = o || {}; o.directory = true; return pick(o); },
+    pickFile: function (o) { o = o || {}; o.directory = false; return pick(o); },
+    pickIntoDefault: pickIntoDefault,
+    refresh: function () { scanNative(document); walkVueTorrent(); },
+    diag: diag,
+    version: "1.0.0"
+  };
+
+  // 有这一行说明注入脚本确实跑起来了（每个 frame 一行，排查时很好认）
+  try {
+    if (window.console && console.info) {
+      console.info("[qb-pick] loaded v" + window.__qbPick.version,
+        "frames:", window.self === window.top ? "top" : "iframe");
+    }
+  } catch (e) {}
+
+  try {
+    if (document.readyState === "loading") {
+      document.addEventListener("DOMContentLoaded", start);
+    } else {
+      later(start);
+    }
+  } catch (e) {
+    debug("start failed", e);
+  }
+
+  } catch (e) {
+    // 任何初始化异常都不能把页面搞挂；把原因留下来供诊断
+    window.__qbPickError = (e && e.message) || String(e);
+    try { console.error("[qb-pick] init failed:", e); } catch (e2) {}
+  }
+})();
+</script>
+
+
+
+
+
+
+
+
+
+
+
+
+
+

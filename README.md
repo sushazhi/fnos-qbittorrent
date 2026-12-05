@@ -2,9 +2,9 @@
 
 **功能强大的BitTorrent下载工具**，飞牛NAS版，接入统一网关。
 
-![qBittorrent](https://img.shields.io/badge/qBittorrent-5.3.0.0-blue?style=flat-square&logo=qbittorrent)
-![VueTorrent](https://img.shields.io/badge/VueTorrent-2.36.1-purple?style=flat-square&logo=vue.js)
-![Platform](https://img.shields.io/badge/Platform-fnOS_1.1.31+-green?style=flat-square&logo=nas)
+![qBittorrent](https://img.shields.io/badge/qBittorrent-5.3.1--1-blue?style=flat-square&logo=qbittorrent)
+![VueTorrent](https://img.shields.io/badge/VueTorrent-2.37.0-purple?style=flat-square&logo=vue.js)
+![Platform](https://img.shields.io/badge/Platform-fnOS_1.2.0401+-green?style=flat-square&logo=nas)
 ![MCP](https://img.shields.io/badge/MCP-%E2%9C%93%20AI%E6%8E%A5%E5%85%A5-8A2BE2?style=flat-square)
 ![License](https://img.shields.io/badge/License-GPL--2.0-blue?style=flat-square)
 
@@ -22,6 +22,7 @@
 | 🔍 **搜索引擎** | 内置多引擎搜索，聚合结果 |
 | ⚡ **速度控制** | 灵活的速度限制和队列管理 |
 | 📁 **文件管理** | 顺序下载、选择性下载、文件优先级 |
+| 📂 **目录选择** | VueTorrent 与原生 WebUI 的目录/文件路径输入框一键调用 fnOS 文件夹选择器（含语义路径提示） |
 | 🛡️ **IP过滤** | 支持IP过滤列表和加密协议 |
 | 🔔 **更新检测** | 自动检测GitHub最新版本，VueTorrent与原生WebUI均支持，按架构匹配 |
 | 🔄 **动态端口** | WebUI改端口后代理自动跟随，无需重启 |
@@ -40,13 +41,34 @@ VueTorrent 为默认WebUI，如需切换至原生WebUI请在 qBittorrent 设置�
 
 > ⚠️ **弹窗提醒**：原生WebUI自动打开新标签页依赖 `window.open()`。请在浏览器中**允许 fnOS 站点弹出窗口**，否则 `window.open()` 会被拦截。拦截后会在窗口头部显示"新标签页打开"按钮，需手动点击打开。
 
+### 📂 fnOS 文件夹选择器
+
+网关注入层给两个 WebUI 的目录/文件输入框都加了一个文件夹按钮，点它直接打开 fnOS 宿主的文件夹选择器，选完自动回填：
+
+| 位置 | 覆盖字段 |
+|------|----------|
+| VueTorrent | 设置 → 下载（默认保存路径、未完成路径、复制 .torrent 到、已完成复制到、监视文件夹）、添加种子（保存路径、下载路径）、移动种子（设置位置）、类别、RSS 规则、创建种子 |
+| 原生 WebUI | 选项 → 下载/日志（默认保存路径、临时路径、种子备份目录 ×2、日志路径、监视文件夹）、添加种子（保存位置、未完成路径）、设置位置、创建种子源目录，以及 SSL 证书/密钥等 `.pathFile` 文件字段 |
+
+- 在 fnOS 桌面 iframe 里：直接调用宿主 JS SDK，选择器原地弹出。
+- 在新标签页里（原生 WebUI 默认）：走 fnOS 授权路由，弹出一个授权窗口，完成后自动回填，不会打断当前页面。
+- 选择时会自动把该目录授权给应用用户，因此 qBittorrent 进程随后可以正常写入；提示条会用 fnOS 文件管理器的显示名（如 `存储空间1/admin 的文件/下载`）回显。
+- 明确排除 **选项 → WebUI → 静态文件位置**（改到别处会让 VueTorrent 直接 404）。
+- 只允许在**经由统一网关**打开的页面使用；直接用 `http://<NAS_IP>:8080` 访问时没有该按钮。
+
+详见 [docs/folder-picker.md](docs/folder-picker.md)。
+
 ---
 
 ## 🏗️ 网关架构
 
 ```
-用户浏览器 → fnOS网关(5666) → qbittorrent.sock → Python反向代理 → 127.0.0.1:8080 → qbittorrent-nox
+用户浏览器 → fnOS网关(5666) → qbittorrent.sock → Go反向代理 → 127.0.0.1:8080 → qbittorrent-nox
 ```
+
+代理与 MCP 服务全部由 Go 实现（`gateway/`，纯静态二进制，**运行时不需要 Python**），
+原 Python 版 `gateway-proxy.py` / `qbt_password.py` / `mcp-server.py` 均已移除；
+口令哈希与端口探测由网关二进制的 `password-hash` / `probe-port` 子命令承担。
 
 代理功能：
 - 自动剥离 `/app/qbittorrent` 路径前缀
@@ -56,41 +78,42 @@ VueTorrent 为默认WebUI，如需切换至原生WebUI请在 qBittorrent 设置�
 - WebSocket Upgrade 透传（原始TCP双向tunnel）
 - 非HTML响应保留gzip压缩透传，HTML响应解压重写
 - 动态读取配置文件端口，WebUI改端口后自动生效
-- 多线程并发处理
+- 静态资源按字节数上限做 LRU 缓存（内容哈希资源改写为 immutable 长缓存）
 - 统一更新检测脚本注入（`update-check.js`），VueTorrent（构建注入）与原生WebUI（网关注入）共用
+- 目录选择器注入（`picker.js`）：给两个 WebUI 的路径输入框挂 fnOS 文件夹选择器按钮，并托管独立标签页的授权回调页（`__qb-pick-callback.html`）
 
 ---
 
 ## 📦 安装与更新
 
-> **系统要求**：fnOS v1.1.3104+（需要统一网关支持）
+> **系统要求**：fnOS v1.2.0401+（需要统一网关与开放 API 支持，目录选择器依赖该版本）
 
 ### 手动安装/更新
 
 1. 打开 **应用中心** → 左下角 **手动安装**
 2. 选择对应架构的fpk文件：
-   - x86设备：`qbittorrent-5.3.0.0-amd64.fpk`
-   - ARM设备：`qbittorrent-5.3.0.0-arm64.fpk`
+   - x86设备：`qbittorrent-5.3.1-1-amd64.fpk`
+   - ARM设备：`qbittorrent-5.3.1-1-arm64.fpk`
 
 或命令行：
 
 ```bash
-appcenter-cli install-local qbittorrent-5.3.0.0-arm64.fpk
+appcenter-cli install-local qbittorrent-5.3.1-1-arm64.fpk
 ```
 
 ---
 
 ## 🏗️ 本地构建
 
-统一使用跨平台 Python 构建脚本 `build.py`，**在 Windows / Linux / macOS 上命令完全一致**，仅需安装 Python 3.8+（项目本身即依赖 Python，无额外负担）。
+统一使用跨平台 Python 构建脚本 `build.py`，**在 Windows / Linux / macOS 上命令完全一致**，仅需安装 Python 3.8+ 与 Go 1.21+（Go 用于交叉编译网关代理与 MCP 服务，`build.py` 会自动按目标架构编译）。
 
 ```bash
 # 基本用法（默认从 manifest 读取版本，默认架构 arm64）
 python build.py
 
-# 指定版本与架构
-python build.py --version 5.3.0.0 --arch amd64
-python build.py --version 5.3.0.0 --arch arm64
+# 指定版本与架构（版本形态 x.y.z-N：前三段是上游版本，N 是打包修订号）
+python build.py --version 5.3.1-2 --arch amd64
+python build.py --version 5.3.1-2 --arch arm64
 
 # 强制重新下载所有依赖
 python build.py --force
@@ -105,8 +128,10 @@ python build.py --force
 | `--force, -f` | 强制重新下载所有依赖 | 关闭 |
 
 **构建特性**：
-- **跨平台**：一份脚本在 Windows / Linux / macOS 通用，自动检测平台并选择对应的官方 `fnpack` 构建工具（`windows-amd64` / `linux-amd64` / `linux-arm` / `darwin-amd64` / `darwin-arm64`）
+- **跨平台**：一份脚本在 Windows / Linux / macOS 通用，自动检测平台并选择对应的官方 `fnpack` 构建工具（`windows-amd64` / `linux-amd64` / `linux-arm` / `darwin-amd64` / `darwin-arm64`）；默认 **fnpack 1.3.4**（可用 `FNPACK_VERSION` 回退旧版本）
+- **签名打包**：Linux / macOS 上先用 `fnpack cert import -key developer.key -crt developer.crt` 导入开发者证书，`build.py` 检测到证书就会自动签名；没证书自动退回 `--nosign` 出未签名包（本地调试可用，上架应用中心必须签名）。**Windows 本地构建固定 `--nosign`**：fnpack 在 Windows 上把文件写成 0666，打包后修可执行位会破坏签名，签名包请走 CI（Linux）
 - **零外部依赖**：下载用内置 `urllib`，解压用内置 `zipfile`，无需安装 `curl` / `unzip` / `jq`
+- **自动编译网关代理**：按 `--arch` 交叉编译 `gateway/`（`CGO_ENABLED=0`，纯静态，无 glibc 依赖），产物写入 `app/bin/qbittorrent-gateway-<arch>`
 - 自动获取对应版本的qBittorrent-nox和VueTorrent
 - 智能代理策略：直连优先、加速源兜底。先直连 `github.com`，用 15 秒短超时（`DIRECT_PROBE_TIMEOUT`）探测连接与首包；探测失败才按 `gh-proxy.com` → `v4.gh-proxy.org` → `ghfast.top` → `ghproxy.imciel.com` 顺序切换。直连可用时享满速，被墙时最多只损失一次探测的时间
 - 统一更新检测脚本（`app/ui/update-check.js`），同时服务于VueTorrent与原生WebUI
@@ -126,7 +151,7 @@ python build.py --force
 
 | 项目 | 默认值 |
 |------|--------|
-| 系统版本 | fnOS v1.1.3104+ |
+| 系统版本 | fnOS v1.2.0401+ |
 | 访问地址 | `http://<NAS_IP>:5666/app/qbittorrent/` |
 | WebUI 监听地址 | `0.0.0.0`（所有 **IPv4** 接口） |
 | WebUI 端口 | `8080` |
@@ -149,7 +174,7 @@ http://<NAS_IP>:8080/api/v2/...     # WebUI API（如 auth/login、torrents/info
 >
 > 🔒 **安全提醒**：改为 `*` 后 WebUI 会同时监听 IPv6，若 NAS 拥有公网 IPv6 地址，WebUI 将直接暴露到互联网。请务必使用强密码，并在路由器/防火墙限制来源，避免被全网扫描访问。
 
-- 网关代理（`gateway-proxy.py`）从本机 `127.0.0.1:8080` 转发，改动监听地址不影响 fnOS 桌面 iframe 访问。
+- 网关代理（`qbittorrent-gateway`）从本机 `127.0.0.1:8080` 转发，改动监听地址不影响 fnOS 桌面 iframe 访问。
 - WebUI/API 仍受 qBittorrent 用户名+密码保护（SSO 模式下为随机内部凭证），需先通过 `auth/login` 获取 cookie 才能调用 API。
 - 如需脚本/自动化调用，可参考 [qBittorrent WebUI API 文档](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0))，例如：
 
@@ -162,7 +187,7 @@ curl -s -c cookies.txt -d "username=<用户>&password=<密码>" \
 curl -s -b cookies.txt "http://<NAS_IP>:8080/api/v2/torrents/info"
 ```
 
-> ⚠️ **安全提醒**：监听所有接口意味着 WebUI 会暴露到局域网，务必使用强密码。若仅需本机/网关访问，可手动把 `qBittorrent.conf` 中 `WebUI\Address` 改回 `127.0.0.1` 后重启应用。
+> ⚠️ **安全提醒**：监听所有接口意味着 WebUI 会暴露到局域网，务必使用强密码。若仅需本机/网关访问，可手动把 `qBittorrent.conf` 中 `[WebUI]` 段内的 `Address` 改回 `127.0.0.1` 后重启应用（qBittorrent 5.x 的写法；旧版本是 `[Preferences]` 段里的 `WebUI\Address`）。
 
 ---
 
@@ -261,7 +286,7 @@ qBittorrent WebUI API 有 100+ 端点，除上述专属工具外，`qb_api_reque
 - Key 即 qBittorrent **Web API Key**（可在 VueTorrent：设置 → WebUI → Web API Key 查看），每次请求实时读取，**轮换后立即生效，无需重启**
 - 未配置 API Key 时仅允许来自 `127.0.0.1` 的请求
 
-> 💡 更多技术细节可查看服务端脚本 `app/bin/mcp-server.py` 头部注释。
+> 💡 更多技术细节可查看 MCP 服务源码 `gateway/cmd/mcp/`（`main.go` / `server.go` / `rpc.go` / `tools.go`）。
 
 ---
 
@@ -291,10 +316,18 @@ qBittorrent WebUI API 有 100+ 端点，除上述专属工具外，`qb_api_reque
 
 | 上游情况 | 处理 |
 | --- | --- |
-| 上游 qBittorrent 版本更高 | `version = <上游版本>.0`，changelog 记为「同步上游版本」 |
-| qBittorrent 相同但上游 libtorrent 更高 | 重新打包，修订号 +1（如 `5.2.4.0` → `5.2.4.1`），changelog 记为「重新打包」 |
+| 上游 qBittorrent 版本更高 | `version = <上游版本>-1`（如 `5.4.0-1`），changelog 记为「同步上游版本」 |
+| qBittorrent 相同但上游 libtorrent 更高 | 重新打包，修订号 +1（如 `5.3.1-1` → `5.3.1-2`），changelog 记为「重新打包」 |
 | qBittorrent 相同但上游 libtorrent 更低或相同 | 无更新，跳过（降级不触发新版本） |
 | 其余 | 无更新，跳过 |
+
+**版本号规则（`x.y.z-N`）**：前三段始终等于上游 qBittorrent 版本（构建与 CI 靠它匹配上游 release tag），`-N` 是本仓库的打包修订号，同一版本线内每重新打包一次就 +1。
+
+- fnOS 应用中心按**数值**比较修订号：`5.3.1-2 > 5.3.1-1`、`5.3.1-10 > 5.3.1-9` 都成立（不是字符串比较）。
+- `-N` 只压得过同一版本线内的包，压不过已安装的同前缀四段版本（`5.3.1-99 < 5.3.1.1`）；历史上发布过四段的版本线，只能靠抬高前三段越过。
+- 不再使用四段 `x.y.z.N`：fnpack 1.3.x 会直接拒绝该形态，无法签名打包；`-N` 是 fnpack 原生接受的形态。
+- 发版前可在真机预检升级判定：`fnos-cli app install-fpk qbittorrent-5.3.1-1-arm64.fpk --volume-id <id> --dry-run --yes`，确认输出里 `canUpgrade` 为 true。
+- 网关（`gateway/update.go`）与前端（`app/ui/update-check.js`）的版本比较按同一规则实现，应用内「发现新版本」与 fnOS 应用中心的判定一致。
 
 ---
 
@@ -305,14 +338,27 @@ fnos-qbittorrent/
 ├── app/
 │   ├── bin/
 │   │   ├── qbittorrent-nox        # qBittorrent守护进程
-│   │   ├── gateway-proxy.py       # Python反向代理（网关模式 + MCP服务托管）
-│   │   ├── mcp-server.py          # qBittorrent MCP Server（AI客户端接入）
-│   │   └── qbt_password.py        # PBKDF2密码哈希生成
+│   │   ├── qbittorrent-gateway-*  # Go反向代理（构建产物，按架构命名）
+│   │   └── qbittorrent-mcp-*      # Go MCP Server（AI客户端接入，按架构命名）
 │   └── ui/
 │       ├── vuetorrent/            # VueTorrent WebUI
 │       ├── config                 # 应用入口配置
 │       ├── images/                # 应用图标
 │       └── update-check.js        # 更新检测脚本
+├── gateway/                       # 网关代理 Go 源码
+│   ├── core.go                    # 共享结构与常量
+│   ├── proxy.go                   # 反向代理核心（转发/缓存/重试）
+│   ├── ws.go                      # WebSocket 隧道
+│   ├── inject.go                  # HTML 注入与资源嵌入
+│   ├── config.go                  # qBittorrent.conf 解析
+│   ├── api.go                     # 代理自有 /api 端点
+│   ├── update.go                  # 更新检测与 fpk 下载
+│   ├── mcp.go                     # MCP 子进程托管
+│   ├── trim.go                    # fnOS 开放 API 客户端
+│   ├── syslang.go                 # 系统语言
+│   ├── internal/qbtconf/          # qBittorrent.conf 的 API Key 解析（与 MCP 共用）
+│   ├── cmd/mcp/                   # MCP 服务（JSON-RPC + 工具实现 + HTTP 层）
+│   └── assets/                    # 注入用 JS/HTML 资源
 ├── cmd/
 │   ├── main                       # 启动/停止/重启/状态
 │   ├── install_init               # 安装前验证
@@ -362,3 +408,4 @@ fnos-qbittorrent/
 本项目基于 [GPL-2.0](LICENSE) 许可证开源。
 
 本项目包含 [qBittorrent](https://github.com/qbittorrent/qBittorrent)（GPL-2.0）及 [VueTorrent](https://github.com/VueTorrent/VueTorrent)（MIT）的分发版本。
+

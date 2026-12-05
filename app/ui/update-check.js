@@ -133,20 +133,35 @@ function qbtApiFetch(url, options) {
     return text.join('<br>');
   }
 
-  function compareVersions(current, latest) {
-    const cur = (current || '').split('.').map(function(n) { return parseInt(n, 10) || 0; });
-    const lat = (latest || '').split('.').map(function(n) { return parseInt(n, 10) || 0; });
+  // 版本号形态：x.y.z 或 x.y.z-N（N 为打包修订号）。与 fnOS 应用中心保持一致：
+  // 点分段按数值比较（缺位补 0），点分段全部相同后再比 -N（N 默认 0）。
+  // 所以 5.3.1-2 > 5.3.1-1、5.3.1-10 > 5.3.1-9；而 5.3.1-9 < 5.3.1.1（四段历史版本点分段更大）。
+  function parseVersion(v) {
+    v = String(v || '').trim();
+    var rev = 0;
+    var dash = v.indexOf('-');
+    if (dash >= 0) {
+      rev = parseInt(v.slice(dash + 1), 10) || 0;
+      v = v.slice(0, dash);
+    }
+    return {
+      parts: v.split('.').map(function(n) { return parseInt(n, 10) || 0; }),
+      rev: rev
+    };
+  }
 
-    const minLen = Math.min(cur.length, lat.length);
-    for (let i = 0; i < minLen; i++) {
-      const curNum = cur[i];
-      const latNum = lat[i];
+  function compareVersions(current, latest) {
+    const cur = parseVersion(current);
+    const lat = parseVersion(latest);
+    const len = Math.max(cur.parts.length, lat.parts.length);
+    for (let i = 0; i < len; i++) {
+      const curNum = i < cur.parts.length ? cur.parts[i] : 0;
+      const latNum = i < lat.parts.length ? lat.parts[i] : 0;
       if (latNum > curNum) return 1;
       if (latNum < curNum) return -1;
     }
-
-    if (lat.length > cur.length) return 1;
-    if (cur.length > lat.length) return -1;
+    if (lat.rev > cur.rev) return 1;
+    if (lat.rev < cur.rev) return -1;
     return 0;
   }
 

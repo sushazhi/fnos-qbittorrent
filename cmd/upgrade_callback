@@ -5,6 +5,12 @@
 APP_NAME="qbittorrent"
 CMD_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN_DIR="${TRIM_APPDEST}/bin"
+# 口令哈希由网关二进制的 password-hash 子命令生成（原 qbt_password.py 已移除）
+GATEWAY_BIN=""
+case "$(uname -m 2>/dev/null)" in
+    x86_64|amd64)  GATEWAY_BIN="${BIN_DIR}/qbittorrent-gateway-amd64" ;;
+    aarch64|arm64) GATEWAY_BIN="${BIN_DIR}/qbittorrent-gateway-arm64" ;;
+esac
 DATA_DIR="${TRIM_PKGVAR}"
 CONFIG_DIR="${DATA_DIR}/qBittorrent/config"
 CONFIG_FILE="${CONFIG_DIR}/qBittorrent.conf"
@@ -119,10 +125,16 @@ echo "检查配置文件..."
 if [ -f "$CONFIG_FILE" ]; then
     echo "使用现有配置: $CONFIG_FILE"
     TMP_UP=$(mktemp)
+    # 5.x 的配置是 [WebUI] 段 + 裸键（键名 WebUI/<Key>），只改 WebUI\xxx
+    # 前缀写法会静默跳过：升级后 RootFolder/Address 还停在旧值。
     awk -v root="${TRIM_APPDEST}/ui/vuetorrent" '
-        /^WebUI\\RootFolder=/ { print "WebUI\\RootFolder=" root; next; }
-        /^WebUI\\Address=/ { print "WebUI\\Address=0.0.0.0"; next; }
-        /^WebUI\\LocalHostAuth=/ { print "WebUI\\LocalHostAuth=false"; next; }
+        { if ($0 ~ /^\[/) { in_webui = ($0 ~ /^\[WebUI\][ \t]*$/); print; next } }
+        in_webui && /^[ \t]*RootFolder=/ { print "RootFolder=" root; next }
+        in_webui && /^[ \t]*Address=/ { print "Address=0.0.0.0"; next }
+        in_webui && /^[ \t]*LocalHostAuth=/ { print "LocalHostAuth=false"; next }
+        /^WebUI\\RootFolder=/ { print "WebUI\\RootFolder=" root; next }
+        /^WebUI\\Address=/ { print "WebUI\\Address=0.0.0.0"; next }
+        /^WebUI\\LocalHostAuth=/ { print "WebUI\\LocalHostAuth=false"; next }
         { print }
     ' "$CONFIG_FILE" > "$TMP_UP"
     mv "$TMP_UP" "$CONFIG_FILE"
@@ -139,8 +151,8 @@ else
         # 随机内部凭证（SSO 网关免密，绝不使用公开默认密码）
         UPGRADE_PASS_HASH=''
         UPGRADE_RANDOM_PASS=$(head -c 24 /dev/urandom 2>/dev/null | base64 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 24)
-        if [ -n "$UPGRADE_RANDOM_PASS" ] && [ -f "$BIN_DIR/qbt_password.py" ]; then
-            UPGRADE_PASS_HASH=$(echo "$UPGRADE_RANDOM_PASS" | python3 "$BIN_DIR/qbt_password.py" 2>/dev/null || echo "")
+        if [ -n "$UPGRADE_RANDOM_PASS" ] && [ -x "$GATEWAY_BIN" ]; then
+            UPGRADE_PASS_HASH=$(printf '%s' "$UPGRADE_RANDOM_PASS" | "$GATEWAY_BIN" password-hash 2>/dev/null || echo "")
         fi
         if [ -z "$UPGRADE_PASS_HASH" ]; then
             echo "错误：无法生成 qBittorrent 内部凭证" > "$TRIM_TEMP_LOGFILE"
@@ -148,19 +160,21 @@ else
         fi
         unset UPGRADE_RANDOM_PASS
 
+        # 默认配置按 qBittorrent 5.x 的写法：[WebUI] 段 + 裸键（键名 WebUI/<Key>）
         cat > "$CONFIG_FILE" << EOF
 [BitTorrent]
 Session\DefaultSavePath=/vol1/@appshare/qbittorrent/downloads/
 Session\TempPath=/vol1/@appshare/qbittorrent/temp/
 [Preferences]
 General\Locale=zh_CN
-WebUI\Address=0.0.0.0
-WebUI\Port=8080
-WebUI\LocalHostAuth=false
-WebUI\Username=admin
-WebUI\Password_PBKDF2=${UPGRADE_PASS_HASH}
-WebUI\AlternativeUIEnabled=true
-WebUI\RootFolder=${TRIM_APPDEST}/ui/vuetorrent
+[WebUI]
+Address=0.0.0.0
+Port=8080
+LocalHostAuth=false
+Username=admin
+Password_PBKDF2=${UPGRADE_PASS_HASH}
+AlternativeUIEnabled=true
+RootFolder=${TRIM_APPDEST}/ui/vuetorrent
 EOF
         unset UPGRADE_PASS_HASH
         echo "默认配置已创建"
@@ -170,8 +184,8 @@ EOF
         mkdir -p "$CONFIG_DIR"
         UPGRADE_PASS_HASH=''
         UPGRADE_RANDOM_PASS=$(head -c 24 /dev/urandom 2>/dev/null | base64 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 24)
-        if [ -n "$UPGRADE_RANDOM_PASS" ] && [ -f "$BIN_DIR/qbt_password.py" ]; then
-            UPGRADE_PASS_HASH=$(echo "$UPGRADE_RANDOM_PASS" | python3 "$BIN_DIR/qbt_password.py" 2>/dev/null || echo "")
+        if [ -n "$UPGRADE_RANDOM_PASS" ] && [ -x "$GATEWAY_BIN" ]; then
+            UPGRADE_PASS_HASH=$(printf '%s' "$UPGRADE_RANDOM_PASS" | "$GATEWAY_BIN" password-hash 2>/dev/null || echo "")
         fi
         if [ -z "$UPGRADE_PASS_HASH" ]; then
             echo "错误：无法生成 qBittorrent 内部凭证" > "$TRIM_TEMP_LOGFILE"
@@ -185,13 +199,14 @@ Session\DefaultSavePath=/vol1/@appshare/qbittorrent/downloads/
 Session\TempPath=/vol1/@appshare/qbittorrent/temp/
 [Preferences]
 General\Locale=zh_CN
-WebUI\Address=0.0.0.0
-WebUI\Port=8080
-WebUI\LocalHostAuth=false
-WebUI\Username=admin
-WebUI\Password_PBKDF2=${UPGRADE_PASS_HASH}
-WebUI\AlternativeUIEnabled=true
-WebUI\RootFolder=${TRIM_APPDEST}/ui/vuetorrent
+[WebUI]
+Address=0.0.0.0
+Port=8080
+LocalHostAuth=false
+Username=admin
+Password_PBKDF2=${UPGRADE_PASS_HASH}
+AlternativeUIEnabled=true
+RootFolder=${TRIM_APPDEST}/ui/vuetorrent
 EOF
         unset UPGRADE_PASS_HASH
         echo "默认配置已创建"

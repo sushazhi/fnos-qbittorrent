@@ -59,10 +59,35 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
+      # 统一网关代理用 Go 实现（gateway/），需要 Go 工具链做 vet/test 与跨架构编译。
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: 'stable'
+          cache: false
+
+      - name: Vet and test Go gateway
+        run: |
+          set -e
+          cd gateway
+          gofmt -l . | tee /tmp/gofmt.out
+          if [ -s /tmp/gofmt.out ]; then
+            echo "::error::以下 Go 文件未 gofmt："
+            cat /tmp/gofmt.out
+            exit 1
+          fi
+          go vet ./...
+          go test ./...
+
       - name: Read version from manifest
         run: |
           APP_VERSION=$(grep "^version\s*=" manifest | sed 's/version\s*=\s*//' | tr -d ' ')
-          QBT_VER=$(echo "$APP_VERSION" | cut -d. -f1-3)
+          # 版本形态：x.y.z 或 x.y.z-N（N 为打包修订号）。构建/匹配上游只用前三段。
+          if ! printf '%s' "$APP_VERSION" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9]+)?$'; then
+            echo "::error::manifest 的 version 不是 x.y.z / x.y.z-N 形态: '${APP_VERSION}'"
+            exit 1
+          fi
+          QBT_VER=$(echo "$APP_VERSION" | sed -E 's/-[0-9]+$//')
           echo "APP_VERSION=${APP_VERSION}" >> $GITHUB_ENV
           echo "QBT_VER=${QBT_VER}" >> $GITHUB_ENV
           echo "APP_VERSION=${APP_VERSION}"
@@ -77,11 +102,13 @@ jobs:
       - name: Run local regression tests
         run: |
           set -e
+          # MCP 服务的协议/加固用例已迁到 Go 单测（gateway/cmd/mcp），
+          # 这里只剩 shell/cmd 层的 Python 回归。
           TESTS="
             scripts/test_main_start_recovery.py
             scripts/test_config_key_forms.py
-            scripts/test_mcp_hardening.py
             scripts/test_profile_acl.py
+            scripts/test_version_scheme.py
           "
           for t in ${TESTS}; do
             if [ ! -f "${t}" ]; then
@@ -293,35 +320,44 @@ jobs:
           cp qbittorrent-nox app/bin/
           chmod +x app/bin/qbittorrent-nox
 
-          if [ -f app/bin/gateway-proxy.py ]; then
-            chmod +x app/bin/gateway-proxy.py
-            echo "gateway-proxy.py ready (reverse proxy + MCP host)"
-          fi
-
-          if [ -f app/bin/mcp-server.py ]; then
-            chmod +x app/bin/mcp-server.py
-            echo "mcp-server.py ready (MCP Server for AI clients)"
-          else
-            echo "ERROR: app/bin/mcp-server.py not found (MCP service is required)"
-            exit 1
-          fi
-
-          if [ -f app/bin/qbt_password.py ]; then
-            chmod +x app/bin/qbt_password.py
-            echo "qbt_password.py ready"
-          else
-            echo "WARNING: qbt_password.py not found"
-          fi
+          # 网关代理 + MCP 服务：按目标架构交叉编译 Go 二进制（纯静态，CGO 关闭）
+          echo "Building Go binaries for ${{ matrix.arch }}..."
+          for pkg in "." "./cmd/mcp"; do
+            case "$pkg" in
+              ".") out="qbittorrent-gateway-${{ matrix.arch }}" ;;
+              *)   out="qbittorrent-mcp-${{ matrix.arch }}" ;;
+            esac
+            GOARCH="${{ matrix.arch }}" CGO_ENABLED=0 GOOS=linux \
+              go -C gateway build -trimpath -ldflags "-s -w" \
+              -o "$PWD/app/bin/$out" "$pkg"
+            chmod +x "app/bin/$out"
+            ls -lh "app/bin/$out"
+            if [ ! -s "app/bin/$out" ]; then
+              echo "::error::Go 二进制为空: $out"
+              exit 1
+            fi
+          done
 
           echo "Binary: $(ls -lh app/bin/qbittorrent-nox | awk '{print $5}')"
           echo "VueTorrent files: $(ls -1 app/ui/vuetorrent/ 2>/dev/null | wc -l)"
 
       - name: Create .fpk package
+        env:
+          FNPACK_KEY: ${{ secrets.FNPACK_KEY }}
+          FNPACK_CRT: ${{ secrets.FNPACK_CRT }}
         run: |
-          FNPACK_URL="https://static2.fnnas.com/fnpack/fnpack-1.2.3-linux-${{ matrix.fnpack_arch }}"
+          # fnpack 1.3.4：支持签名打包（1.3.3 的 Windows 版有只读句柄 sync 的 bug，1.3.4 已修）
+          FNPACK_BINARY="fnpack-1.3.4-linux-${{ matrix.fnpack_arch }}"
+          FNPACK_URL="https://static2.fnnas.com/fnpack/${FNPACK_BINARY}"
           echo "Downloading fnpack from: $FNPACK_URL"
           wget -q "$FNPACK_URL" -O fnpack
           chmod +x fnpack
+
+          # 仓库里 cmd/* 以 100644 入库，checkout 后没有 x 位；fnpack 按源文件权限写 tar，
+          # 打包前补 +x，避免 fnOS 上 `-x $MAIN_SCRIPT` 检查失败。（必须在签名前完成，
+          # 打包后改写归档会破坏 checksums/signature。）
+          chmod +x cmd/* 2>/dev/null || true
+          chmod +x app/bin/* 2>/dev/null || true
 
           echo "Verifying required files..."
           for file in manifest ICON.PNG ICON_256.PNG README.md LICENSE THIRD_PARTY_LICENSES.md app cmd config wizard; do
@@ -332,12 +368,34 @@ jobs:
             echo "  ✓ $file"
           done
 
-          echo "Running fnpack build..."
-          ./fnpack build .
+          # 签名：配了 FNPACK_KEY/FNPACK_CRT 就导入开发者证书出签名包；缺任一退回 --nosign
+          FNPACK_SIGN_ARGS="--nosign"
+          if [ -n "${FNPACK_KEY}" ] && [ -n "${FNPACK_CRT}" ]; then
+            printf '%s\n' "${FNPACK_KEY}" > /tmp/developer.key
+            printf '%s\n' "${FNPACK_CRT}" > /tmp/developer.crt
+            if ./fnpack cert import -key /tmp/developer.key -crt /tmp/developer.crt; then
+              FNPACK_SIGN_ARGS=""
+            else
+              echo "::warning::fnpack 证书导入失败，退回未签名打包"
+            fi
+          else
+            echo "::warning::未配置 FNPACK_KEY/FNPACK_CRT，生成未签名 fpk（上架应用中心必须签名）"
+          fi
+
+          echo "Running fnpack build... (${FNPACK_SIGN_ARGS:-使用开发者证书签名})"
+          ./fnpack build ${FNPACK_SIGN_ARGS} .
 
           if [ ! -f qbittorrent.fpk ]; then
             echo "ERROR: fnpack did not generate qbittorrent.fpk"
             exit 1
+          fi
+
+          if [ -z "${FNPACK_SIGN_ARGS}" ]; then
+            if ! tar -tf qbittorrent.fpk | grep -qx 'META-INF/signature.json'; then
+              echo "::error::证书已导入，但产物缺少 META-INF/signature.json，签名打包未生效"
+              exit 1
+            fi
+            echo "Signed package verified: META-INF/signature.json present"
           fi
 
           PACKAGE_NAME="qbittorrent-${APP_VERSION}-${{ matrix.arch }}.fpk"
@@ -365,7 +423,7 @@ jobs:
           **Architecture:** ${{ matrix.arch }}
           **qBittorrent-nox Release:** ${QBT_RELEASE_TAG}
           **VueTorrent Version:** ${VUETORRENT_RESOLVED:-${VUETORRENT_VERSION}}（请求: ${VUETORRENT_VERSION}）
-          **MCP Server:** ✓ included (app/bin/mcp-server.py, 高危操作开关默认关闭)
+          **MCP Server:** ✓ included (app/bin/qbittorrent-mcp-${{ matrix.arch }}, 高危操作开关默认关闭)
 
           **Git Info:**
           - Commit: \`${{ github.sha }}\`

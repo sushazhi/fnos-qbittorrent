@@ -3,7 +3,7 @@
 build.py - 统一的 fnOS 应用打包脚本（跨平台，替代 build.ps1 / build.sh）
 
 用法:
-    python build.py [--version 5.2.3.2] [--arch arm64|amd64] [--force]
+    python build.py [--version 5.3.1-1] [--arch arm64|amd64] [--force]
 
 特性:
     - 自动检测操作系统 (Windows/Linux)，选择对应的 fnpack 构建工具
@@ -13,6 +13,7 @@ build.py - 统一的 fnOS 应用打包脚本（跨平台，替代 build.ps1 / bu
     - 使用内置 zipfile 解压，无需外部 unzip
 """
 import argparse
+import glob
 import gzip
 import hashlib
 import io
@@ -32,10 +33,18 @@ PROJECT_DIR = os.path.dirname(os.path.abspath(__file__))
 BUILD_DIR = os.path.join(PROJECT_DIR, ".local-build")
 MANIFEST_FILE = os.path.join(PROJECT_DIR, "manifest")
 VERSION_FILE = os.path.join(BUILD_DIR, "versions.json")
+# Go 网关源码目录（交叉编译进 app/bin/qbittorrent-gateway-<arch>）
+GO_GATEWAY_SRC = os.path.join(PROJECT_DIR, "gateway")
 
 # 架构检测：arm64 的 fnpack 在 Linux 上叫 arm
-FNPACK_BASE = "https://static2.fnnas.com/fnpack/fnpack-1.2.3"
-FNPACK_VER = "1.2.3"  # 用于版本缓存判断，需与 FNPACK_BASE 中的版本一致
+FNPACK_BASE = "https://static2.fnnas.com/fnpack/fnpack"
+# fnpack 版本策略（官方 1.3.4，2026-12-03 发布）：
+#   1.3.x 起 build 默认对 .fpk 签名：导入过开发者证书（fnpack cert import）就直接签，
+#   没有证书会失败，需要用 --nosign 退回未签名包（本地安装可用；上架应用中心必须签名）；
+#   1.3.x 的版本校验只接受 x.y.z / x.y.z-<整数>，与本仓库的 5.3.1-N 一致。
+#   1.3.3 的 Windows 版打包收尾会 sync 只读句柄而失败，1.3.4 已修复。
+#   需要回退旧工具时设环境变量 FNPACK_VERSION（如 FNPACK_VERSION=1.2.3）。
+FNPACK_VERSION_DEFAULT = "1.3.4"
 
 # GitHub 下载加速源（按顺序尝试，直连放在最后兜底）
 #
@@ -120,6 +129,14 @@ def get_platform_arch():
     return "amd64"
 
 
+def get_fnpack_version():
+    """返回要使用的 fnpack 版本，FNPACK_VERSION 环境变量优先。"""
+    override = os.environ.get("FNPACK_VERSION", "").strip()
+    if override:
+        return override
+    return FNPACK_VERSION_DEFAULT
+
+
 def get_fnpack_url(arch):
     """根据平台和架构返回 fnpack 下载地址，覆盖 Windows/Linux/macOS。
 
@@ -135,7 +152,41 @@ def get_fnpack_url(arch):
     else:  # linux
         # Linux arm64 官方文件名为 linux-arm
         fnpack_arch = "arm" if get_platform_arch() == "arm64" else "amd64"
-    return f"{FNPACK_BASE}-{plat}-{fnpack_arch}"
+    return f"{FNPACK_BASE}-{get_fnpack_version()}-{plat}-{fnpack_arch}"
+
+
+def fnpack_build_flags(fnpack_path):
+    """返回 `fnpack build` 的额外参数（签名开关）。
+
+    fnpack 1.3.x 起打包默认签名：没导入开发者证书（fnpack cert import）时 build
+    会直接失败，此时用 --nosign 退回未签名包（本地安装可用；上架应用中心必须签名）。
+    1.2.x 没有签名功能、也不认 --nosign，返回空列表。
+
+    Windows 本地构建一律 --nosign：fnpack 在 Windows 上会把文件写成 0666（无执行位），
+    打包后修正归档权限会改变 app.tgz 的 sha256，使 checksums.json / signature.json
+    失效；签名包因此只在 Linux/macOS（CI）上出。
+    """
+    def _run(*args):
+        try:
+            proc = subprocess.run([fnpack_path, *args], capture_output=True, text=True, timeout=60)
+            return ((proc.stdout or "") + (proc.stderr or "")).lower()
+        except Exception:
+            return ""
+
+    if "nosign" not in _run("build", "--help"):
+        return []  # fnpack 1.2.x 没有签名功能
+
+    if get_platform() == "windows":
+        log("  Windows 上 fnpack 会写成 0666，打包后需改写归档修可执行位（会破坏签名）→ 使用 --nosign", "yellow")
+        return ["--nosign"]
+
+    status = _run("cert", "status")
+    if not status.strip() or "ready" not in status or "not configured" in status or "missing" in status:
+        log("  未配置开发者证书（可用 fnpack cert import 导入）→ 使用 --nosign 生成未签名包", "yellow")
+        return ["--nosign"]
+
+    log("  检测到开发者证书 → 打包将使用该证书签名", "green")
+    return []
 
 
 def load_versions():
@@ -247,8 +298,27 @@ def _verify_text(path):
     return None
 
 
+def _verify_exe(path):
+    """校验可执行文件头（构建工具 fnpack 用）。
+
+    fnpack 是「构建机平台」的二进制而不是目标平台的：Windows 是 PE（MZ）、
+    Linux 是 ELF、macOS 是 Mach-O。所以这里接受三种魔数，只拦代理返回的
+    HTML/空内容——按 ELF 严格校验会让 Windows 上必然失败。
+    """
+    with open(path, "rb") as f:
+        head = f.read(4)
+    if head.startswith(b"\x7fELF") or head.startswith(b"MZ"):
+        return None
+    if head in (b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf",
+                b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xce",
+                b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
+        return None
+    return f"缺少可执行文件头（前 4 字节 {head!r}，通常是代理返回的 HTML 错误页）"
+
+
 # 类型 -> 校验器。raw 表示不校验内容（保留给未来可能的其它下载）
-_VERIFIERS = {"elf": _verify_elf, "zip": _verify_zip, "text": _verify_text}
+_VERIFIERS = {"elf": _verify_elf, "zip": _verify_zip, "text": _verify_text,
+              "exe": _verify_exe}
 
 
 def verify_file(path, kind, expect_arch=None, expect_sha256=""):
@@ -415,6 +485,20 @@ def read_manifest_version():
     return ""
 
 
+# 应用版本号形态：x.y.z（上游版本线）或 x.y.z-N（同一版本线下的打包修订号）。
+# fnOS 应用中心按数值把 -N 当修订号比较（实测 3.6.1-2 > 3.6.1-1、3.6.1-10 > 3.6.1-9），
+# fnpack 1.2.3 / 1.3.4 都接受该形态；四段 x.y.z.w 在 fnpack 1.3.x 会被拒绝（无法签名）。
+APP_VERSION_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)(?:-(\d+))?$")
+
+
+def split_app_version(app_version):
+    """拆出 (上游版本线 x.y.z, 打包修订号 N)；格式非法返回 None。"""
+    m = APP_VERSION_RE.match((app_version or "").strip())
+    if not m:
+        return None
+    return "%s.%s.%s" % (m.group(1), m.group(2), m.group(3)), int(m.group(4) or 0)
+
+
 def update_manifest(build_dir, version):
     """复制 manifest 并更新版本号。"""
     dest = os.path.join(build_dir, "manifest")
@@ -460,8 +544,61 @@ def _fix_tar_permissions(tar_bytes, outer_patterns):
     return out_buf.getvalue()
 
 
+def prepare_exec_permissions(build_dir):
+    """打包前给 cmd/* 与 app/bin/* 补可执行位（POSIX 构建机）。
+
+    仓库里这些脚本以 100644 入库，Linux/CI checkout 后没有 x 位；fnpack 按源文件
+    权限写 tar，缺 x 位会让 fnOS 的 `-x $MAIN_SCRIPT` 检查失败（"未找到主脚本"）。
+    Windows 上 chmod 不生效（fnpack 仍写 0666），由打包后的 fix_fpk_permissions 兜底。
+    """
+    if os.name != "posix":
+        return
+    count = 0
+    for pattern in ("cmd/*", "app/bin/*"):
+        for p in glob.glob(os.path.join(build_dir, pattern)):
+            if os.path.isfile(p):
+                os.chmod(p, 0o755)
+                count += 1
+    log(f"  补可执行位: {count} 个文件", "gray")
+
+
+def _fpk_has_signature(fpk_path):
+    """包内是否有 fnpack 1.3.x 生成的签名（决定归档能否被改写）。"""
+    try:
+        with tarfile.open(fpk_path, "r:gz") as t:
+            return any(m.name == "META-INF/signature.json" for m in t.getmembers())
+    except Exception:
+        return False
+
+
+def _fpk_needs_perm_fix(fpk_path):
+    """检查 fpk 内 cmd/* 与 app.tgz 内 bin/* 是否缺少可执行位。"""
+    with tarfile.open(fpk_path, "r:gz") as t:
+        for m in t.getmembers():
+            if m.isreg() and re.match(r"^cmd/[^/]+$", m.name) and not (m.mode & 0o111):
+                return True
+            if m.isreg() and m.name == "app.tgz":
+                data = t.extractfile(m).read()
+                inner = tarfile.open(fileobj=io.BytesIO(gzip.decompress(data)), mode="r")
+                for im in inner.getmembers():
+                    if im.isreg() and im.name.startswith("bin/") and not (im.mode & 0o111):
+                        return True
+    return False
+
+
 def fix_fpk_permissions(fpk_path):
-    """修正 fpk 内 cmd/* 与 app.tgz 内 bin/* 的可执行权限（Windows 打包产物为 0666）。"""
+    """修正 fpk 内 cmd/* 与 app.tgz 内 bin/* 的可执行权限（Windows 打包产物为 0666）。
+
+    只在确实缺少可执行位时才改写归档：改写会改变 app.tgz 的字节，checksums.json
+    里记录的 sha256 随之失效，签名包（META-INF/signature.json）会被 fnOS 拒收。
+    """
+    if not _fpk_needs_perm_fix(fpk_path):
+        log("  可执行权限已正确，跳过 fpk 改写（不破坏签名）", "gray")
+        return
+    if _fpk_has_signature(fpk_path):
+        log("  ERROR: 已签名的包缺少可执行位，但改写归档会破坏签名。", "red")
+        log("         签名包请在 Linux/macOS 上构建（CI 即如此），或显式 --nosign 出未签名包。", "red")
+        sys.exit(1)
     with gzip.open(fpk_path, "rb") as f:
         raw = f.read()
     fixed = _fix_tar_permissions(raw, re.compile(r"^cmd/[^/]+$"))
@@ -512,6 +649,48 @@ def inject_version(vue_index_html, version, arch):
     log(f"  Update check version/arch updated to {version}/{arch}", "green")
 
 
+def build_go_binaries(arch, build_dir):
+    """为 fpk 交叉编译两个 Go 二进制（网关代理 + MCP 服务）。
+
+    代理与 MCP 都由 Go 实现（见 gateway/），旧 Python 版 gateway-proxy.py /
+    qbt_password.py / mcp-server.py 已全部移除。这里必须产出目标架构的静态
+    二进制：CGO 关闭后不依赖 NAS 上 glibc 版本，amd64/arm64 都从同一份源码
+    交叉编译。
+    """
+    go = shutil.which("go")
+    if not go:
+        log("  ERROR: 未找到 go 命令，无法构建 Go 二进制（需要 Go 1.21+）", "red")
+        sys.exit(1)
+    if not os.path.isdir(GO_GATEWAY_SRC):
+        log(f"  ERROR: 找不到 Go 源码目录: {GO_GATEWAY_SRC}", "red")
+        sys.exit(1)
+    goarch = "arm64" if arch == "arm64" else "amd64"
+    env = dict(os.environ)
+    env.update({"CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": goarch, "GOFLAGS": "-trimpath"})
+    bin_dir = os.path.join(build_dir, "app", "bin")
+    # (输出文件名, 包路径)；包路径相对 GO_GATEWAY_SRC
+    targets = [
+        (f"qbittorrent-gateway-{arch}", "."),
+        (f"qbittorrent-mcp-{arch}", "./cmd/mcp"),
+    ]
+    for name, pkg in targets:
+        out = os.path.join(bin_dir, name)
+        proc = subprocess.run(
+            [go, "build", "-ldflags", "-s -w", "-o", out, pkg],
+            cwd=GO_GATEWAY_SRC, env=env, capture_output=True, text=True,
+        )
+        if proc.returncode != 0:
+            log(f"  ERROR: {name} 编译失败：", "red")
+            log((proc.stdout or "")[-4000:], "red")
+            log((proc.stderr or "")[-4000:], "red")
+            sys.exit(1)
+        if not os.path.exists(out) or os.path.getsize(out) == 0:
+            log(f"  ERROR: {name} 产物为空", "red")
+            sys.exit(1)
+        os.chmod(out, 0o755)
+        log(f"  Go 二进制就绪: {name} ({os.path.getsize(out) // 1024} KB, {goarch})", "green")
+
+
 def main():
     parser = argparse.ArgumentParser(description="fnOS 应用统一打包脚本")
     parser.add_argument("--version", "-v", default="", help="打包版本号（默认读 manifest）")
@@ -536,9 +715,14 @@ def main():
     log(f"Target architecture: {arch}", "cyan")
     log(f"Platform: {get_platform()}", "cyan")
 
-    # qBittorrent-nox 版本 = 应用版本前 3 段
-    qbt_ver = ".".join(app_version.split(".")[:3])
-    log(f"qBittorrent-nox version: {qbt_ver}", "cyan")
+    # qBittorrent-nox 版本 = 应用版本前三段；-N 只是打包修订号，不参与上游匹配
+    parsed = split_app_version(app_version)
+    if not parsed:
+        log(f"ERROR: 版本号 {app_version!r} 不是 x.y.z 或 x.y.z-N 形态。"
+            "四段 x.y.z.w 已废弃（fnpack 1.3.x 拒绝该形态，无法签名打包）", "red")
+        sys.exit(1)
+    qbt_ver, app_revision = parsed
+    log(f"qBittorrent-nox version: {qbt_ver}（打包修订号 {app_revision}）", "cyan")
 
     # 获取最新 qBittorrent-nox release tag（匹配 qbt_ver）
     qbt_tag = ""
@@ -566,8 +750,8 @@ def main():
         sys.exit(1)
     log(f"  -> qBittorrent-nox release: {qbt_tag}", "cyan")
 
-    # 获取 VueTorrent 最新版本（不锁定版本；旧内核兼容问题由 gateway-proxy.py
-    # 注入的"内核兼容性检测"脚本兜底：内核过旧时显示提示而非静默空白）
+    # 获取 VueTorrent 最新版本（不锁定版本；旧内核兼容问题由网关注入的
+    # "内核兼容性检测"脚本兜底：内核过旧时显示提示而非静默空白）
     vue_ver = ""
     try:
         log("Fetching latest VueTorrent version...", "cyan")
@@ -639,11 +823,8 @@ def main():
         # copy2 保留缓存文件的权限，这里再显式兜一次，避免缓存来自旧脚本时没有执行位
         os.chmod(daemon_target, 0o755)
 
-    # 复制 Python 脚本
-    for script in ["gateway-proxy.py", "qbt_password.py", "mcp-server.py"]:
-        p = os.path.join(PROJECT_DIR, "app", "bin", script)
-        if os.path.exists(p):
-            shutil.copy2(p, os.path.join(BUILD_DIR, "app", "bin", script))
+    # Go 二进制（网关代理 + MCP 服务；Python 版已全部移除）
+    build_go_binaries(arch, BUILD_DIR)
 
     # [4/5] VueTorrent
     log("[4/5] Preparing VueTorrent WebUI...", "yellow")
@@ -693,10 +874,12 @@ def main():
     fnpack_path = os.path.join(BUILD_DIR, fnpack_name)
     # 缓存判定和校验统一交给 download()：以前这里单独判「文件存在且大小非零」，
     # 缓存里一个被代理写入的 HTML 文件能一路走到 fnpack build 才炸。
-    # 注意 fnpack 不校验架构字节：Linux arm64 构建机用的官方包是 32 位 linux-arm，
-    # e_machine 与构建机不同，只校验 ELF 魔数（+ 可选 sha256）。
-    if not download(fnpack_url, fnpack_path, "fnpack", "fnpack", FNPACK_VER, force,
-                    use_proxy=False, kind="elf", expect_sha256=FNPACK_SHA256):
+    # kind="exe" 只认可执行文件魔数（PE / ELF / Mach-O）：fnpack 是构建机平台的
+    # 二进制，Windows 上必须是 PE，按 ELF 校验会让 Windows 构建必然失败。
+    # fnpack 不校验架构字节：Linux arm64 构建机用的官方包是 32 位 linux-arm。
+    fnpack_version = get_fnpack_version()
+    if not download(fnpack_url, fnpack_path, "fnpack", "fnpack", fnpack_version, force,
+                    use_proxy=False, kind="exe", expect_sha256=FNPACK_SHA256):
         log("  ERROR: fnpack 下载/校验失败，构建中止", "red")
         sys.exit(1)
 
@@ -709,14 +892,19 @@ def main():
     if os.path.exists(fpk_out):
         os.remove(fpk_out)
 
+    # 仓库里 cmd/* 是 100644，打包前补 x 位，避免 fnOS 上 `-x $MAIN_SCRIPT` 失败；
+    # 签名包必须保证打包后不再改写归档，所以这一步必须在 fnpack 之前做。
+    prepare_exec_permissions(BUILD_DIR)
+    sign_args = fnpack_build_flags(fnpack_path)
+
     log("  Running fnpack build...", "gray")
     old_cwd = os.getcwd()
     os.chdir(BUILD_DIR)
     try:
         if get_platform() == "windows":
-            proc = subprocess.run([fnpack_path, "build", "."], capture_output=True)
+            proc = subprocess.run([fnpack_path, "build", *sign_args, "."], capture_output=True)
         else:
-            proc = subprocess.run(["./" + fnpack_name, "build", "."], capture_output=True)
+            proc = subprocess.run(["./" + fnpack_name, "build", *sign_args, "."], capture_output=True)
     finally:
         os.chdir(old_cwd)
 

@@ -3,6 +3,12 @@
 
 APP_NAME="qbittorrent"
 BIN_DIR="${TRIM_APPDEST}/bin"
+# 口令哈希由网关二进制的 password-hash 子命令生成（原 qbt_password.py 已移除）
+GATEWAY_BIN=""
+case "$(uname -m 2>/dev/null)" in
+    x86_64|amd64)  GATEWAY_BIN="${BIN_DIR}/qbittorrent-gateway-amd64" ;;
+    aarch64|arm64) GATEWAY_BIN="${BIN_DIR}/qbittorrent-gateway-arm64" ;;
+esac
 DATA_DIR="${TRIM_PKGVAR}"
 CONFIG_DIR="${DATA_DIR}/qBittorrent/config"
 CONFIG_FILE="${CONFIG_DIR}/qBittorrent.conf"
@@ -42,16 +48,12 @@ unset _stale_lock
 if ! chmod +x "$BIN_DIR/qbittorrent-nox" 2>/dev/null; then
     echo "Warning: Failed to set executable permission on qbittorrent-nox" > "$TRIM_TEMP_LOGFILE"
 fi
-if [ -f "$BIN_DIR/qbt_password.py" ]; then
-    chmod +x "$BIN_DIR/qbt_password.py" 2>/dev/null || true
-fi
-
 # 生成密码哈希（优先用户提供的密码；否则自动生成强随机内部凭证，避免使用公开默认密码）
 # 通过 stdin 传入密码（避免在 ps 中暴露命令行参数）
 PASSWORD_HASH=""
 if [ -n "${wizard_password:-}" ]; then
     echo "Generating password hash from user-provided password..."
-    PASSWORD_HASH=$(echo "${wizard_password}" | python3 "$BIN_DIR/qbt_password.py" 2>/dev/null || echo "")
+    PASSWORD_HASH=$(printf '%s' "${wizard_password}" | "$GATEWAY_BIN" password-hash 2>/dev/null || echo "")
     if [ -z "$PASSWORD_HASH" ]; then
         echo "警告：密码哈希生成失败，将使用随机生成密码" > "$TRIM_TEMP_LOGFILE"
     else
@@ -67,7 +69,7 @@ if [ -z "$PASSWORD_HASH" ]; then
         RANDOM_PASS=$(echo "$RANDOM_PASS" | tr -dc 'a-zA-Z0-9' | head -c 24)
     fi
     if [ -n "$RANDOM_PASS" ]; then
-        PASSWORD_HASH=$(echo "$RANDOM_PASS" | python3 "$BIN_DIR/qbt_password.py" 2>/dev/null || echo "")
+        PASSWORD_HASH=$(printf '%s' "$RANDOM_PASS" | "$GATEWAY_BIN" password-hash 2>/dev/null || echo "")
         echo "Generated random internal credential (SSO mode)"
     fi
     unset RANDOM_PASS
@@ -299,7 +301,7 @@ else
         # 极端兜底：仍未获得密码哈希时，重新生成随机凭证，绝不使用公开默认密码
         RANDOM_PASS=$(head -c 24 /dev/urandom 2>/dev/null | base64 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 24)
         OLD_USER="admin"
-        OLD_PASS=$(echo "$RANDOM_PASS" | python3 "$BIN_DIR/qbt_password.py" 2>/dev/null || echo "")
+        OLD_PASS=$(printf '%s' "$RANDOM_PASS" | "$GATEWAY_BIN" password-hash 2>/dev/null || echo "")
         if [ -z "$OLD_PASS" ]; then
             echo "错误：无法生成 qBittorrent 内部凭证" > "$TRIM_TEMP_LOGFILE"
             exit 1
@@ -308,6 +310,9 @@ else
     fi
 
     # 根据UI类型创建完整默认配置
+    # 必须用 qBittorrent 5.x 的写法：[WebUI] 段 + 裸键（对应 QSettings 键
+    # WebUI/<Key>）。写成 [Preferences] + WebUI\xxx 只有依赖 5.x 的一次性
+    # 迁移才会生效，新建配置时就是死键：UI 开关、RootFolder、凭证全都读不到。
     case "$UI_TYPE" in
         vuetorrent)
             cat > "$CONFIG_FILE" << CFGEOF
@@ -315,15 +320,16 @@ else
 Session\DefaultSavePath=${SAVE_PATH}
 [Preferences]
 General\Locale=zh_CN
-WebUI\Address=0.0.0.0
-WebUI\Port=8080
-WebUI\LocalHostAuth=false
-WebUI\Username=${OLD_USER}
-WebUI\Password_PBKDF2=${OLD_PASS}
-WebUI\ClickjackingProtection=false
-WebUI\CSRFProtection=false
-WebUI\AlternativeUIEnabled=true
-WebUI\RootFolder=${TRIM_APPDEST}/ui/vuetorrent
+[WebUI]
+Address=0.0.0.0
+Port=8080
+LocalHostAuth=false
+Username=${OLD_USER}
+Password_PBKDF2=${OLD_PASS}
+ClickjackingProtection=false
+CSRFProtection=false
+AlternativeUIEnabled=true
+RootFolder=${TRIM_APPDEST}/ui/vuetorrent
 [Application]
 FileLogger\Backup=false
 CFGEOF
@@ -335,14 +341,15 @@ CFGEOF
 Session\DefaultSavePath=${SAVE_PATH}
 [Preferences]
 General\Locale=zh_CN
-WebUI\Address=0.0.0.0
-WebUI\Port=8080
-WebUI\LocalHostAuth=false
-WebUI\Username=${OLD_USER}
-WebUI\Password_PBKDF2=${OLD_PASS}
-WebUI\ClickjackingProtection=false
-WebUI\CSRFProtection=false
-WebUI\AlternativeUIEnabled=false
+[WebUI]
+Address=0.0.0.0
+Port=8080
+LocalHostAuth=false
+Username=${OLD_USER}
+Password_PBKDF2=${OLD_PASS}
+ClickjackingProtection=false
+CSRFProtection=false
+AlternativeUIEnabled=false
 [Application]
 FileLogger\Backup=false
 CFGEOF

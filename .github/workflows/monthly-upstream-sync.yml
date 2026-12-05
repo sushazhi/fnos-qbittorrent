@@ -328,7 +328,7 @@ jobs:
           # 确保构建下载的二进制与 manifest/changelog 记录严格一致。
           # 若 manifest 领先上游（例如上游把对应 release 撤回），则留空，
           # 由构建侧按版本前缀自行匹配。
-          TARGET_QBT="$(echo "${{ steps.release.outputs.version }}" | cut -d. -f1-3)"
+          TARGET_QBT="$(echo "${{ steps.release.outputs.version }}" | sed -E 's/-[0-9]+$//')"
           UPSTREAM_QBT="${{ steps.check.outputs.upstream_qbt }}"
           UPSTREAM_TAG="${{ steps.check.outputs.upstream_tag }}"
 

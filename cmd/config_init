@@ -12,19 +12,36 @@ CURRENT_UI_TYPE="vuetorrent"
 CURRENT_USERNAME="admin"
 HAS_CREDENTIALS="false"
 
+# 读单个 WebUI 键：[WebUI] 段内的裸键优先（qBittorrent 5.x 原生写法），
+# 回退到历史的 WebUI\xxx 写法。只认后者时，5.x 配置读不到任何值：
+# 设置页会把界面类型永远显示成默认的 VueTorrent，用户改完再打开一看
+# 又变回去了，以为是切换没生效。
+_read_webui_key() {
+    awk -v k="$2" '
+        function strip(line, prefix) { return substr(line, length(prefix) + 1) }
+        {
+            if ($0 ~ /^\[/) { in_webui = ($0 == "[WebUI]"); next }
+            if (in_webui) { p = k "="; if (index($0, p) == 1) { v = strip($0, p); exit } }
+            p2 = "WebUI\\" k "=";
+            if (index($0, p2) == 1) { v = strip($0, p2) }
+        }
+        END { if (v != "") print v }
+    ' "$1" 2>/dev/null
+}
+
 if [ -f "$CONFIG_FILE" ]; then
-    ALT_UI=$(grep -E "^WebUI\\\\AlternativeUIEnabled=" "$CONFIG_FILE" 2>/dev/null | head -1 | cut -d'=' -f2 | tr -d ' \r\n')
+    ALT_UI=$(_read_webui_key "$CONFIG_FILE" "AlternativeUIEnabled")
     if [ "$ALT_UI" = "true" ]; then
         CURRENT_UI_TYPE="vuetorrent"
     elif [ "$ALT_UI" = "false" ]; then
         CURRENT_UI_TYPE="native"
     fi
 
-    CURRENT_USERNAME=$(grep -E "^WebUI\\\\Username=" "$CONFIG_FILE" 2>/dev/null | head -1 | cut -d'=' -f2 | tr -d ' \r\n')
+    CURRENT_USERNAME=$(_read_webui_key "$CONFIG_FILE" "Username")
     CURRENT_USERNAME="${CURRENT_USERNAME:-admin}"
 
     # 检测是否已有凭据（用户名+密码哈希都存在）
-    CURRENT_PASS=$(grep -E "^WebUI\\\\Password_PBKDF2=" "$CONFIG_FILE" 2>/dev/null | head -1 | cut -d'=' -f2- | tr -d ' \r\n')
+    CURRENT_PASS=$(_read_webui_key "$CONFIG_FILE" "Password_PBKDF2")
     if [ -n "$CURRENT_PASS" ]; then
         HAS_CREDENTIALS="true"
     fi

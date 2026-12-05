@@ -7,16 +7,21 @@ check_upstream.py — 检查 qBittorrent 上游版本并按需更新 manifest
   release tag 形如: release-<qBittorrent 版本>_v<libtorrent 版本>
   例: release-5.2.4_v2.0.15
 
-manifest 版本形如 5.2.4.0:
-  前 3 段 = 上游 qBittorrent 版本
-  第 4 段 = 本仓库修订号（同一上游版本需要重新打包时递增）
+manifest 版本形如 5.3.1-1:
+  前三段 = 上游 qBittorrent 版本（也是构建时匹配上游 release tag 的版本线）
+  后缀 -N = 本仓库打包修订号（同一上游版本需要重新打包时递增）
+
+  为什么用 x.y.z-N 而不是四段 x.y.z.N：fnOS 应用中心按数值把 -N 当修订号比较
+  （实测 4.1.4-2 > 4.1.4-1、4.1.4-10 > 4.1.4-9），因此同一版本线内递增 N 就能被
+  识别为升级；而四段写法会被 fnpack 1.3.x 拒绝（无法签名）。注意 -N 只压得过同
+  版本线的四段包（x.y.z-N < x.y.z.1），历史四段版本只能靠抬高前三段越过。
 
 判定规则:
-  1) 上游 qBittorrent 版本 > manifest 前 3 段
-       -> 有新版本，新版本号 = <上游版本>.0
-  2) 上游 qBittorrent 版本 == manifest 前 3 段，
+  1) 上游 qBittorrent 版本 > manifest 前三段
+       -> 有新版本，新版本号 = <上游版本>-1
+  2) 上游 qBittorrent 版本 == manifest 前三段，
      但 libtorrent 版本高于 manifest changelog 中记录的值
-       -> 需要重新打包，第 4 段 +1
+       -> 需要重新打包，修订号 +1（5.3.1-1 -> 5.3.1-2）
   3) 其余情况 -> 无更新
      （libtorrent 降级或相同都不触发，避免把旧版本写回 changelog）
 
@@ -54,6 +59,8 @@ TAG_RE = re.compile(r"^release-(\d+(?:\.\d+)*)_v(\d+(?:\.\d+)*)$")
 VERSION_LINE_RE = re.compile(r"(?m)^version\s*=.*$")
 CHANGELOG_LINE_RE = re.compile(r"(?m)^changelog\s*=.*$")
 LIBTORRENT_RE = re.compile(r"libtorrent\s+(\d+(?:\.\d+)*)")
+# manifest 的应用版本号：x.y.z-N（N 为打包修订号）；兼容历史四段 x.y.z.N。
+APP_VERSION_RE = re.compile(r"^(\d+\.\d+\.\d+)(?:\.(\d+))?(?:-(\d+))?$")
 
 PROJECT_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DEFAULT_MANIFEST = os.path.join(PROJECT_DIR, "manifest")
@@ -86,6 +93,22 @@ def compare_versions(a, b):
     if pa < pb:
         return -1
     return 0
+
+
+def split_app_version(value):
+    """把 manifest 的 version 拆成 (上游版本线 x.y.z, 打包修订号 N)。
+
+    接受 `x.y.z`、`x.y.z-N`，并兼容历史四段 `x.y.z.N`（第 4 段当修订号）。
+    无法识别时抛 ValueError：宁可让这次自动发版失败，也不要按错误版本继续算。
+    """
+    m = APP_VERSION_RE.match(str(value or "").strip())
+    if not m:
+        raise ValueError(
+            "manifest 的 version=%r 不是 x.y.z / x.y.z-N 形态（历史四段 x.y.z.N 也兼容）"
+            % (value,))
+    core = m.group(1)
+    revision = int(m.group(3) if m.group(3) is not None else (m.group(2) or 0))
+    return core, revision
 
 
 # ---------------------------------------------------------------------------
@@ -229,9 +252,7 @@ def render_manifest(text, version, qbt, libtorrent, reason=""):
 # 判定
 # ---------------------------------------------------------------------------
 def decide(current_version, current_libtorrent, upstream, force=False):
-    parts = current_version.split(".")
-    current_qbt = ".".join(parts[:3])
-    revision = int(parts[3]) if len(parts) > 3 and parts[3].isdigit() else 0
+    current_qbt, revision = split_app_version(current_version)
 
     result = {
         "has_update": False,
@@ -246,12 +267,12 @@ def decide(current_version, current_libtorrent, upstream, force=False):
 
     if qbt_cmp > 0:
         result["has_update"] = True
-        result["new_version"] = "%s.0" % upstream["qbt"]
+        result["new_version"] = "%s-1" % upstream["qbt"]
         result["reason"] = "上游 qBittorrent 升级 %s -> %s" % (current_qbt, upstream["qbt"])
     elif qbt_cmp == 0 and current_libtorrent and \
             compare_versions(upstream["libtorrent"], current_libtorrent) > 0:
         result["has_update"] = True
-        result["new_version"] = "%s.%d" % (current_qbt, revision + 1)
+        result["new_version"] = "%s-%d" % (current_qbt, revision + 1)
         result["reason"] = "上游 libtorrent 变更 %s -> %s" % (current_libtorrent, upstream["libtorrent"])
     elif qbt_cmp == 0 and not current_libtorrent:
         # changelog 中解析不到 libtorrent 版本 -> libtorrent 规则无法生效。
@@ -263,7 +284,7 @@ def decide(current_version, current_libtorrent, upstream, force=False):
     if force and not result["has_update"]:
         # 强制模式：上游版本相同时递增修订号，保证总能产出新包
         result["has_update"] = True
-        result["new_version"] = "%s.%d" % (current_qbt, revision + 1)
+        result["new_version"] = "%s-%d" % (current_qbt, revision + 1)
         result["reason"] = "强制更新（--force，上游版本未变化）"
 
     return result
@@ -300,9 +321,17 @@ def main(argv=None):
         log("ERROR: %s" % exc)
         return 2
     current_libtorrent = read_manifest_libtorrent(text)
-    current_qbt = ".".join(current_version.split(".")[:3])
-    log("当前 manifest 版本: %s (qBittorrent %s / libtorrent %s)"
-        % (current_version, current_qbt, current_libtorrent or "未记录"))
+    try:
+        current_qbt, current_revision = split_app_version(current_version)
+    except ValueError as exc:
+        log("ERROR: %s" % exc)
+        return 2
+    log("当前 manifest 版本: %s (qBittorrent %s / 修订号 %d / libtorrent %s)"
+        % (current_version, current_qbt, current_revision, current_libtorrent or "未记录"))
+    if re.match(r"^\d+\.\d+\.\d+\.\d+$", current_version):
+        log("WARNING: manifest 仍是历史四段版本 %s；下次发版会写回 x.y.z-N 形态，"
+            "建议现在改为 x.y.z-N（应用中心按数值比较 -N 修订号，四段版本在 "
+            "fnpack 1.3.x 下也无法签名）" % current_version)
 
     try:
         releases = fetch_releases(token=token, api_base=args.api_base)

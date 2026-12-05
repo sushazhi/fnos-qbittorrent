@@ -13,8 +13,14 @@ PID_FILE="${TRIM_PKGTMP}/${APP_NAME}.pid"
 PROXY_PID_FILE="${TRIM_PKGTMP}/${APP_NAME}-proxy.pid"
 LOG_FILE="${TRIM_PKGVAR}/${APP_NAME}.log"
 
-PROXY_SCRIPT="${BIN_DIR}/gateway-proxy.py"
 GATEWAY_SOCK="${TRIM_APPDEST}/qbittorrent.sock"
+
+# 统一网关代理：Go 静态二进制（无解释器开销，HTTP 细节由标准库兜底）。
+GATEWAY_BIN=""
+case "$(uname -m 2>/dev/null)" in
+    x86_64|amd64)  GATEWAY_BIN="${BIN_DIR}/qbittorrent-gateway-amd64" ;;
+    aarch64|arm64) GATEWAY_BIN="${BIN_DIR}/qbittorrent-gateway-arm64" ;;
+esac
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 # 公共的 profile 权限 / 实例锁自愈逻辑（upgrade_callback 也用它，保证口径一致）
@@ -74,29 +80,16 @@ port_available() {
     case "$addr" in
         ''|'*') addr="0.0.0.0" ;;
     esac
-    if command -v python3 >/dev/null 2>&1; then
-        python3 - "$addr" "$port" >/dev/null 2>&1 <<'PY'
-import errno
-import socket
-import sys
-
-sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-try:
-    sock.bind((sys.argv[1], int(sys.argv[2])))
-except OSError as exc:
-    # 2 = 地址本身有问题（例如配了个本机没有的 IP），不该算成“被占用”
-    sys.exit(2 if exc.errno != errno.EADDRINUSE else 1)
-finally:
-    sock.close()
-PY
+    # 网关二进制自带 bind 探测：0 空闲 / 1 被占用 / 其他异常按空闲处理
+    if [ -n "$GATEWAY_BIN" ] && [ -x "$GATEWAY_BIN" ]; then
+        "$GATEWAY_BIN" probe-port "$addr" "$port" >/dev/null 2>&1
         case "$?" in
-            0) return 0 ;;   # 能 bind：空闲
-            1) return 1 ;;   # EADDRINUSE：被占用
-            *) return 0 ;;   # 地址不可绑等异常：不归因于占用，交给 qBittorrent 报真实错误
+            0) return 0 ;;
+            1) return 1 ;;
+            *) return 0 ;;
         esac
     fi
-    # 退化为“能否连上”：有服务在监听即视为占用；
+    # 二进制缺失时退化为“能否连上”：有服务在监听即视为占用；
     # 连不上或环境不支持 /dev/tcp 时按空闲处理（宁可启动失败并报出真实原因，
     # 也不要把可用端口误判成被占用而白白顺延）
     if (exec 3<>"/dev/tcp/${addr}/${port}") >/dev/null 2>&1; then
@@ -193,10 +186,11 @@ repair_profile_acls() {
 }
 
 kill_orphan_proxies() {
-    # 清理所有残留的 gateway-proxy 进程（防止历史孤儿进程堆积占用内存）
-    # 匹配本应用专用的 GATEWAY_SOCK，避免误杀其他应用
+    # 清理所有残留的 gateway 代理进程（防止历史孤儿进程堆积占用内存）
+    # 匹配本应用专用的 GATEWAY_SOCK，避免误杀其他应用。
+    # 只清本应用 socket 对应的网关进程，避免误杀其他应用
     local orphans
-    orphans=$(pgrep -f "gateway-proxy.py.*${GATEWAY_SOCK}" 2>/dev/null)
+    orphans=$(pgrep -f "qbittorrent-gateway.*${GATEWAY_SOCK}" 2>/dev/null)
     for pid in $orphans; do
         # 跳过本次要启动的 PID 文件记录
         if [ -f "$PROXY_PID_FILE" ] && [ "$pid" = "$(cat "$PROXY_PID_FILE" 2>/dev/null)" ]; then
@@ -210,7 +204,7 @@ kill_orphan_mcps() {
     # MCP 由代理托管；代理被强杀后 MCP 会沦为孤儿并一直占着 8082，
     # 新实例绑不上端口只在日志里留下 Errno 98 的报错，很容易被误读成
     # “WebUI 端口被占用”。启动新代理前先清干净。
-    pkill -f "mcp-server.py.*--config ${CONFIG_FILE}" 2>/dev/null || true
+    pkill -f "qbittorrent-mcp.*--config ${CONFIG_FILE}" 2>/dev/null || true
 }
 
 start_proxy() {
@@ -233,12 +227,12 @@ start_proxy() {
     read_qbt_port
     kill_orphan_mcps
 
-    if [ ! -f "$PROXY_SCRIPT" ]; then
-        echo "Warning: proxy script not found at $PROXY_SCRIPT, gateway proxy unavailable"
+    if [ -n "$GATEWAY_BIN" ] && [ -x "$GATEWAY_BIN" ]; then
+        "$GATEWAY_BIN" run "$GATEWAY_SOCK" 127.0.0.1 "$WEBUI_PORT" "$CONFIG_FILE" >> "$LOG_FILE" 2>&1 &
+    else
+        echo "Warning: gateway binary missing ($GATEWAY_BIN), gateway proxy unavailable"
         return 1
     fi
-
-    python3 "$PROXY_SCRIPT" "$GATEWAY_SOCK" 127.0.0.1 "$WEBUI_PORT" "$CONFIG_FILE" >> "$LOG_FILE" 2>&1 &
 
     PROXY_PID=$!
     echo $PROXY_PID > "$PROXY_PID_FILE"
@@ -275,15 +269,15 @@ stop_proxy() {
         rm -f "$PROXY_PID_FILE"
     fi
     # 兜底：清理所有残留的同名代理进程，确保不留孤儿
-    pkill -f "gateway-proxy.py.*${GATEWAY_SOCK}" 2>/dev/null || true
+    pkill -f "qbittorrent-gateway.*${GATEWAY_SOCK}" 2>/dev/null || true
     rm -f "$GATEWAY_SOCK"
     echo "proxy stopped"
 }
 
-# MCP 服务进程由 gateway-proxy 托管（启动/热重启见其内部 _ensure_mcp_proc），
-# 这里仅在停止流程做兜底清理，防止 proxy 被 kill -9 后 MCP 沦为孤儿
+# MCP 服务进程由网关代理托管（启动/热重启见 gateway/mcp.go 的 Ensure），
+# 这里仅在停止流程做兜底清理，防止代理被 kill -9 后 MCP 沦为孤儿
 stop_mcp() {
-    pkill -f "mcp-server.py.*--config ${CONFIG_FILE}" 2>/dev/null || true
+    pkill -f "qbittorrent-mcp.*--config ${CONFIG_FILE}" 2>/dev/null || true
 }
 
 case "$1" in
@@ -352,8 +346,10 @@ start)
         # 正常安装流程中，install_callback 已创建配置；此处仅作极端兜底，绝不使用公开默认密码
         BOOT_PASS_HASH=''
         BOOT_RANDOM_PASS=$(head -c 24 /dev/urandom 2>/dev/null | base64 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 24)
-        if [ -n "$BOOT_RANDOM_PASS" ] && [ -f "$BIN_DIR/qbt_password.py" ]; then
-            BOOT_PASS_HASH=$(echo "$BOOT_RANDOM_PASS" | python3 "$BIN_DIR/qbt_password.py" 2>/dev/null || echo "")
+        if [ -n "$BOOT_RANDOM_PASS" ]; then
+            if [ -n "$GATEWAY_BIN" ] && [ -x "$GATEWAY_BIN" ]; then
+                BOOT_PASS_HASH=$(printf '%s' "$BOOT_RANDOM_PASS" | "$GATEWAY_BIN" password-hash 2>/dev/null || echo "")
+            fi
         fi
         if [ -z "$BOOT_PASS_HASH" ]; then
             echo "错误：无法生成 qBittorrent 内部凭证" > "$TRIM_TEMP_LOGFILE"
@@ -361,19 +357,24 @@ start)
         fi
         unset BOOT_RANDOM_PASS
 
+        # 默认配置按 qBittorrent 5.x 的写法生成：[WebUI] 段 + 裸键。
+        # 5.x 读的键是 WebUI/<Key>，落到文件里就是 [WebUI] 段内的裸键；
+        # [Preferences] + WebUI\xxx 是 4.x 写法，5.x 只在旧版本升级时靠
+        # migrateWebUISettings() 迁一次，新建配置写成那样只能碰运气。
         cat > "$CONFIG_FILE" << EOF
 [BitTorrent]
 Session\DefaultSavePath=/vol1/@appshare/qbittorrent/downloads/
 Session\TempPath=/vol1/@appshare/qbittorrent/temp/
 [Preferences]
 General\Locale=zh_CN
-WebUI\Address=127.0.0.1
-WebUI\Port=${WEBUI_PORT}
-WebUI\LocalHostAuth=false
-WebUI\Username=admin
-WebUI\Password_PBKDF2=${BOOT_PASS_HASH}
-WebUI\AlternativeUIEnabled=true
-WebUI\RootFolder=${TRIM_APPDEST}/ui/vuetorrent
+[WebUI]
+Address=127.0.0.1
+Port=${WEBUI_PORT}
+LocalHostAuth=false
+Username=admin
+Password_PBKDF2=${BOOT_PASS_HASH}
+AlternativeUIEnabled=true
+RootFolder=${TRIM_APPDEST}/ui/vuetorrent
 [Application]
 FileLogger\Backup=false
 EOF
@@ -436,7 +437,7 @@ EOF
 
     # 尽早启动代理，与 qBittorrent 并行初始化
     # 代理会等待 qBittorrent WebUI 就绪后才接受请求
-    # 直接同步调用，避免子 shell 使 gateway-proxy.py 脱离管理、残留孤儿进程
+    # 直接同步调用，避免子 shell 使网关代理脱离管理、残留孤儿进程
     start_proxy
 
     # 短等待后检测进程是否存活（最长 3s，按 0.1s 间隔检测）

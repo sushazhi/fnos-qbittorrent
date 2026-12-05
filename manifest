@@ -1,7 +1,7 @@
 appname = qbittorrent
-version = 5.3.1.0
+version = 5.3.1-1
 display_name = qBittorrent
-desc = <b>功能强大的BitTorrent下载工具</b>，支持RSS订阅、搜索引擎、速度控制、WebUI远程访问。<br><br>🎨 <b>智能适配：</b>VueTorrent正常在iframe中使用 | 原生WebUI自动弹出新标签页解决iframe兼容问题<br><br>🤖 <b>MCP AI 接入：</b>内置MCP Server，DeepSeek Harness / Hermes / QwenPaw / OpenClaw等AI客户端可直接管理下载任务<br><br>🔔 <b>更新检测：</b>VueTorrent与原生WebUI均支持自动检测GitHub最新版本，一键更新<br><br>🐛 <b>问题反馈：</b><a href="https://github.com/sushazhi/fnos-qbittorrent/issues" target="_blank">GitHub Issues</a>
+desc = <b>功能强大的BitTorrent下载工具</b>，支持RSS订阅、搜索引擎、速度控制、WebUI远程访问。<br><br>🎨 <b>智能适配：</b>VueTorrent正常在iframe中使用 | 原生WebUI自动弹出新标签页解决iframe兼容问题 | 目录/文件路径一键调用 fnOS 文件夹选择器<br><br>🤖 <b>MCP AI 接入：</b>内置MCP Server，DeepSeek Harness / Hermes / QwenPaw / OpenClaw等AI客户端可直接管理下载任务<br><br>🔔 <b>更新检测：</b>VueTorrent与原生WebUI均支持自动检测GitHub最新版本，一键更新<br><br>🐛 <b>问题反馈：</b><a href="https://github.com/sushazhi/fnos-qbittorrent/issues" target="_blank">GitHub Issues</a>
 
 # 系统要求
 platform = all
@@ -25,4 +25,5 @@ desktop_uidir = ui
 desktop_applaunchname = qbittorrent.Application
 
 # 更新日志
-changelog = v5.3.1.0<br>1. 同步上游版本qbittorrent 5.3.1 libtorrent 2.1.3
+changelog = v5.3.1-1<br>1. VueTorrent 与原生 WebUI 的目录/文件路径输入框全部接入 fnOS 文件夹选择器（iframe 直连、新标签页授权路由双通道）<br>2. 版本号改为 5.3.1-N 形态：前三段仍是上游 qBittorrent 版本，N 为打包修订号<br>3. 修复原生 WebUI 一直停在「正在加载」、且被 iframe 嵌住时不再自动跳转新标签页的问题
+
