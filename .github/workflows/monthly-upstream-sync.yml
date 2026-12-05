@@ -273,7 +273,7 @@ jobs:
             echo "| 上游最新 tag | \`${{ steps.check.outputs.upstream_tag }}\` |"
             echo "| 上游 qBittorrent / libtorrent | ${{ steps.check.outputs.upstream_qbt }} / ${{ steps.check.outputs.upstream_libtorrent }} |"
             echo "| 上游发布时间 | ${{ steps.check.outputs.upstream_published_at }} |"
-            echo "| 包内锁定 VueTorrent | \`${{ steps.vue.outputs.vue_current }}\` |"
+            echo "| 同步前 VueTorrent 锁定 | \`${{ steps.vue.outputs.vue_current }}\` |"
             echo "| 上游 VueTorrent 最新 | \`${{ steps.vue.outputs.vue_latest }}\`（${{ steps.vue.outputs.vue_published_at }}） |"
             echo "| VueTorrent 是否有更新 | ${{ steps.vue.outputs.vue_changed }} |"
             echo "| 是否有更新 | ${HAS_UPDATE:-未知（检查步骤未产出结果）} |"
