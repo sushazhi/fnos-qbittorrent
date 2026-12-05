@@ -7,7 +7,7 @@
 项目配置了两个 GitHub Actions 工作流文件：
 
 1. **Build and Release**（`.github/workflows/build-and-release.yml`）- 构建 .fpk 包；推送 `v*` 标签时同时创建 GitHub Release
-2. **Monthly Upstream Sync**（`.github/workflows/monthly-upstream-sync.yml`）- 每月最后一天检查并同步上游版本
+2. **Monthly Upstream Sync**（`.github/workflows/monthly-upstream-sync.yml`）- 每月最后一天检查并同步上游 qBittorrent 与 VueTorrent 版本
 
 > 发布（Release）不是独立文件，而是 `build-and-release.yml` 里的 `release` job，仅在标签构建时运行。
 
@@ -23,6 +23,10 @@
 - ✅ 每月最后一天检查上游 `userdocs/qbittorrent-nox-static` 最新版本
 - ✅ 有更新：改写 `manifest` 的 `version` 与 `changelog` → 提交推送 → 打 tag → 触发构建发布
   - `changelog` 为**整行覆盖**，只保留最新版本这一条，不会累加历史版本的更新内容
+- ✅ 同时检查上游 `VueTorrent/VueTorrent` 最新版本：比仓库锁定的 `vuetorrent.version` 新时，
+  **递增打包修订号**（`5.3.1-1` → `5.3.1-2`）并更新锁定文件，随同一个提交发布
+  - 与 qBittorrent 更新同轮时不重复递增修订号（版本号已由上游 qbt 更新推进到 `<qbt>-1`）
+  - 只更新 VueTorrent 时同样会顺手更新 README 顶部的 VueTorrent 徽章
 - ✅ 无更新：不产生任何提交；但仍会检查「manifest 当前版本是否已完整发布」
 - ✅ 自愈：若发现 manifest 版本**缺少远端 tag**或**缺少 GitHub Release**（上次运行部分失败），会补打 tag 并重新触发一次构建发布，避免永久漏发
 
@@ -60,6 +64,24 @@ if [ "${TOMORROW}" = "01" ]; then ... # 今天是本月最后一天
 
 > 若 `manifest` 的 changelog 中缺少 libtorrent 记录，libtorrent 规则无法生效，脚本会输出 `::warning::` 提示，避免上游 libtorrent 升级被静默漏掉。
 
+### VueTorrent 版本同步（`vuetorrent.version`）
+
+VueTorrent 是打进 `app/ui/vuetorrent/` 的 WebUI，发版节奏与 qBittorrent 无关。它的「包内版本」由仓库根目录的 `vuetorrent.version` 锁定（单行版本号，如 `2.38.0`）：
+
+- **构建侧**：`build-and-release.yml` 默认读这个文件决定下载哪个 VueTorrent 版本，不再默认取 `latest`。这样同一个 tag 隔几天重建得到的是同一个 WebUI，manifest/changelog 里写的版本和包内文件也对得上。
+- **同步侧**：月度同步工作流用 `scripts/check_vuetorrent.py` 比对「上游 latest」与「锁定版本」，每月一次。
+
+| 情况 | 处理 |
+| --- | --- |
+| 上游 latest > `vuetorrent.version`，且本轮 qBittorrent 无更新 | 递增打包修订号（`5.3.1-1` → `5.3.1-2`），changelog 记为「VueTorrent 升级 x -> y」 |
+| 上游 latest > `vuetorrent.version`，且本轮 qBittorrent 有更新 | 版本号已由 qBittorrent 更新推到 `<qbt>-1`，这里只把 VueTorrent 变化追加为 changelog 第 2 条，不再递增修订号 |
+| 上游 latest == `vuetorrent.version` | 不动 |
+| 上游 latest < `vuetorrent.version`（上游撤回 release 等） | 只输出 `::warning::`，不回退锁定版本 |
+
+> 上游 API 失败时脚本以退出码 3 结束，让整个月度任务变红：宁可人工重跑一次，也不静默把旧 WebUI 留在包里（每月只跑一次，静默漏发要等用户反馈才会发现）。
+
+> `vuetorrent.version` 字段必须随 `manifest` 进同一个提交——两者共同描述「这个版本号对应的包内容」，拆成两个提交会出现 tag 指向一半旧一半新的状态。
+
 ### 打包签名（fnpack 1.3.4）
 
 `build-and-release.yml` 使用 **fnpack 1.3.4**（1.3.3 的 Windows 版打包收尾会 `sync` 只读句柄而失败，已修）。1.3.x 起 `fnpack build` 默认对 fpk 签名：
@@ -80,6 +102,8 @@ gh workflow run build-and-release.yml --ref "v<new_version>" -f "qbt_release_tag
 
 其中 `-f qbt_release_tag=...` 会把同步工作流解析出的上游 tag 直接传给构建，保证「下载的二进制」与「manifest/changelog 记录的版本」严格一致。若不传（例如补发路径），构建侧会退化为按 qBittorrent 版本前缀匹配并取 libtorrent 最高的一条。
 
+VueTorrent 版本同理：dispatch 前用 `git show "<tag>:vuetorrent.version"` 从该 tag 里读出锁定版本再传下去。这样补发历史 tag 时也是按那个版本构建，不会把当前最新的 WebUI 塞进旧版本的包；早于版本锁定机制的老 tag 没有这个文件，退回不传参、由构建侧按 `latest` 处理。
+
 > 如果希望「推标签自动触发构建」而不显式 dispatch，则需改用 Personal Access Token（PAT）来推送标签，但那样会与显式 dispatch 一起造成重复构建，故本项目采用显式 dispatch 的确定性方案。
 
 ### 脚本
@@ -97,13 +121,31 @@ python3 scripts/check_upstream.py --write
 python3 scripts/check_upstream.py --force --write
 ```
 
+VueTorrent 版本检查封装在 `scripts/check_vuetorrent.py`（同样只用标准库）：
+
+```bash
+# 只检查（打印上游 latest 与锁定版本）
+python3 scripts/check_vuetorrent.py
+
+# 检查并改写 manifest / vuetorrent.version
+python3 scripts/check_vuetorrent.py --write
+
+# 模拟「与 qBittorrent 更新同轮」（不重复递增修订号）
+python3 scripts/check_vuetorrent.py --qbt-updated true --write
+
+# 离线指定上游版本（调试用，跳过网络请求）
+python3 scripts/check_vuetorrent.py --latest 2.39.0 --write
+```
+
+退出码：`0` 检查成功（无论是否有更新）、`2` manifest / `vuetorrent.version` 缺失或无法解析、`3` 无法获取上游 release、`4` 上游 latest 版本号无法解析。
+
 ## Build and Release 工作流
 
 ### 触发条件
 
 - 推送 `v*` 标签（例如 `v5.3.1-1`）
 - 创建 Pull Request 到 `main` / `develop` / `test`
-- 手动触发（可选择 VueTorrent 版本）
+- 手动触发（默认使用 `vuetorrent.version` 锁定的版本，也可手动指定）
 - 被 Monthly Upstream Sync 通过 `gh workflow run` 触发（此时 `github.ref` 为该 tag，因此也会创建 Release）
 
 ### 功能
@@ -112,6 +154,8 @@ python3 scripts/check_upstream.py --force --write
 - ✅ 从 userdocs 静态构建下载 qBittorrent-nox（musl 静态链接），版本由 `manifest` 决定
 - ✅ 交叉编译 Go 网关代理（`gateway/` → `app/bin/qbittorrent-gateway-<arch>`，`CGO_ENABLED=0` 纯静态）
 - ✅ 集成 VueTorrent WebUI 与更新检查脚本
+  - 版本由仓库根目录 `vuetorrent.version` 锁定（手动触发时可用 `vuetorrent_version` 输入覆盖，填 `latest` 表示跟随上游最新，不推荐）
+  - 打包后断言包内 `version.txt` 与请求版本一致，避免「更新日志写着新版本、界面还是旧版」
 - ✅ 创建 .fpk 包格式
 - ✅ 上传构建产物（保留30天）
 - ✅ 标签构建时自动创建 GitHub Release
@@ -131,7 +175,8 @@ python3 scripts/check_upstream.py --force --write
 ### 环境配置
 
 - **二进制来源**: userdocs/qbittorrent-nox-static (musl 静态)
-- **qBittorrent / libtorrent 版本**: 以仓库根目录 `manifest` 为准（当前 5.2.4 / 2.0.15）
+- **qBittorrent / libtorrent 版本**: 以仓库根目录 `manifest` 为准（当前 5.3.1，对应上游 libtorrent 2.1.3）
+- **VueTorrent 版本**: 以仓库根目录 `vuetorrent.version` 为准（当前 2.38.0）；老 tag 没有该文件时退回 `latest`
 - **上游 tag**: 优先由调用方通过 `qbt_release_tag` 传入；未传时按 `manifest` 的 qBittorrent 版本匹配，并取 libtorrent 最高的一条
 
 ### 构建产物
@@ -151,7 +196,7 @@ python3 scripts/check_upstream.py --force --write
 1. 进入 Actions 标签
 2. 选择 "Build and Release qBittorrent for fnOS" 工作流
 3. 点击 "Run workflow"
-4. 可选填写 VueTorrent 版本（留空为 `latest`）
+4. 可选填写 VueTorrent 版本（留空则使用仓库锁定的 `vuetorrent.version`；填 `latest` 会跟随上游最新，产物不可复现）
 5. 可选填写 `qbt_release_tag`（上游 tag，如 `release-5.2.4_v2.0.15`；留空则按 `manifest` 版本自动匹配 libtorrent 最高的一条）
 6. 点击 "Run workflow" 按钮
 
@@ -182,7 +227,7 @@ git push origin v5.3.1-1
 
 #### 方法 2: 由 Monthly Upstream Sync 自动完成
 
-每月最后一天检测到上游有更新时，会自动改写 `manifest` → 提交 → 打标签 → 触发构建发布，无需人工介入。
+每月最后一天检测到上游 qBittorrent 或 VueTorrent 有更新时，会自动改写 `manifest`（必要时递增修订号）→ 提交 → 打标签 → 触发构建发布，无需人工介入。
 
 #### 方法 3: 手动触发同步工作流
 
@@ -206,13 +251,13 @@ git push origin v5.3.1-1
 
 ### 发布流程
 
-**自动（推荐）**：每月最后一天由 Monthly Upstream Sync 检查上游，有更新则自动完成「改 manifest → 提交 → 打标签 → 构建 → 发布」。
+**自动（推荐）**：每月最后一天由 Monthly Upstream Sync 检查上游 qBittorrent 与 VueTorrent，有更新则自动完成「改 manifest（必要时递增修订号并更新 `vuetorrent.version`）→ 提交 → 打标签 → 构建 → 发布」。
 
 **手动**：
 
-1. 修改 `manifest` 的 `version` 与 `changelog`
+1. 修改 `manifest` 的 `version` 与 `changelog`（若是纯 VueTorrent 更新，同时把 `vuetorrent.version` 改成目标版本，并把修订号 +1）
 2. 合并到 main
-3. 推送同名标签（`git push origin v5.3.1-1`）
+3. 推送同名标签（`git push origin v5.3.1-2`）
 4. `build-and-release.yml` 自动构建并创建 GitHub Release
 
 ### 故障排查
@@ -229,8 +274,9 @@ git push origin v5.3.1-1
 
 1. 查看 "Monthly Upstream Sync" 的日志
 2. `check_upstream.py` 退出码含义：`2` manifest 缺失、`3` 无法获取上游 release、`4` 上游没有可识别的 tag
-3. 确认 `GITHUB_TOKEN` 未被上游 API 限流（脚本会自动使用 `secrets.GITHUB_TOKEN` 访问 `api.github.com`，无需额外配置；若确实被限流，可改用 `--api-base` 走镜像）
-4. 修复后手动 `workflow_dispatch` 重跑
+3. `check_vuetorrent.py` 退出码含义：`2` manifest / `vuetorrent.version` 缺失或无法解析、`3` 无法获取上游 VueTorrent release、`4` 上游 latest 版本号无法解析
+4. 确认 `GITHUB_TOKEN` 未被上游 API 限流（脚本会自动使用 `secrets.GITHUB_TOKEN` 访问 `api.github.com`，无需额外配置；若确实被限流，可改用 `--api-base` 走镜像）
+5. 修复后手动 `workflow_dispatch` 重跑
 
 #### 下载产物失败
 
@@ -248,6 +294,19 @@ git push origin v5.3.1-1
 python3 scripts/check_upstream.py                  # 只检查，打印结果
 python3 scripts/check_upstream.py --write          # 检查并改写 manifest
 python3 scripts/check_upstream.py --force --write  # 强制产生一次更新（测试用）
+```
+
+VueTorrent 侧同理（`scripts/check_vuetorrent.py`）：
+
+```bash
+python3 scripts/check_vuetorrent.py                # 只检查
+python3 scripts/check_vuetorrent.py --latest 2.39.0 --write   # 离线模拟一次更新
+```
+
+对应的回归测试在 `scripts/test_vuetorrent_sync.py`（纯标准库，已加入 CI 的本地回归测试列表）：
+
+```bash
+python3 scripts/test_vuetorrent_sync.py
 ```
 
 ### 目录选择器前端测试（可选，需要 jsdom）

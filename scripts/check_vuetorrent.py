@@ -169,9 +169,13 @@ def next_item_number(body):
     return (max(numbers) + 1) if numbers else 1
 
 
-def render_manifest(text, final_version, vue_current, vue_latest,
-                    qbt_updated=False, bump_version=False):
-    """改写 manifest 的 version（仅在递增修订号时）与 changelog。
+def render_manifest(text, final_version, vue_current, vue_latest, qbt_updated=False):
+    """改写 manifest 的 version 与 changelog。
+
+    version 一律写成 final_version：
+      - 只有 VueTorrent 更新时 final_version 是递增后的修订号；
+      - 与 qBittorrent 更新同轮时 final_version 就是 check_upstream.py 刚写入的版本号，
+        重写同一个值是幂等的。
 
     changelog 语义与 check_upstream.render_manifest 一致：整行覆盖，只保留本次发布
     这一条（最多两条：qBittorrent 更新 + VueTorrent 更新），历史条目一律删除，
@@ -192,8 +196,7 @@ def render_manifest(text, final_version, vue_current, vue_latest,
         body = "1. %s" % item
     changelog = "v%s<br>%s" % (final_version, body)
 
-    if bump_version:
-        text = VERSION_LINE_RE.sub(lambda _m: "version = %s" % final_version, text, 1)
+    text = VERSION_LINE_RE.sub(lambda _m: "version = %s" % final_version, text, 1)
 
     matches = list(CHANGELOG_LINE_RE.finditer(text))
     if matches:
@@ -326,8 +329,7 @@ def main(argv=None):
         return 0
 
     new_text = render_manifest(text, final_version, vue_current, vue_latest,
-                               qbt_updated=qbt_updated,
-                               bump_version=bool(decision["new_version"]))
+                               qbt_updated=qbt_updated)
     if new_text != text:
         with open(manifest_path, "w", encoding="utf-8", newline="\n") as handle:
             handle.write(new_text)

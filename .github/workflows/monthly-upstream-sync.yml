@@ -322,8 +322,21 @@ jobs:
 
           UPDATE_QBT="${{ steps.check.outputs.has_update }}"
           VUE_CHANGED="${{ steps.vue.outputs.vue_changed }}"
+          VUE_LATEST="${{ steps.vue.outputs.vue_latest }}"
           QBT_MSG="qbittorrent ${{ steps.check.outputs.upstream_qbt }} / libtorrent ${{ steps.check.outputs.upstream_libtorrent }}"
-          VUE_MSG="VueTorrent ${{ steps.vue.outputs.vue_current }} -> ${{ steps.vue.outputs.vue_latest }}"
+          VUE_MSG="VueTorrent ${{ steps.vue.outputs.vue_current }} -> ${VUE_LATEST}"
+
+          # README 顶部的 VueTorrent 徽章是用户第一眼看到的「包内版本」，随版本一起更新。
+          # 匹配不到（徽章格式被改）只告警，不阻断发布。
+          if [ "${VUE_CHANGED}" = "true" ]; then
+            sed -i -E "s|badge/VueTorrent-[0-9]+(\.[0-9]+)*-purple|badge/VueTorrent-${VUE_LATEST}-purple|" README.md
+            if grep -q "badge/VueTorrent-${VUE_LATEST}-purple" README.md; then
+              git add README.md
+              echo "README VueTorrent 徽章更新为 ${VUE_LATEST}"
+            else
+              echo "::warning::README 的 VueTorrent 徽章未能更新（格式已变），请手动检查"
+            fi
+          fi
 
           if [ "${UPDATE_QBT}" = "true" ] && [ "${VUE_CHANGED}" = "true" ]; then
             git commit -m "chore: 同步上游版本 ${QBT_MSG}，${VUE_MSG}"
