@@ -35,7 +35,9 @@ env:
 # 以及第二个构建的 gh release create 因 Release 已存在而失败。
 concurrency:
   group: build-and-release-${{ github.ref }}
-  cancel-in-progress: false
+  # 同一 ref 的新运行直接取消旧运行：构建卡在下载时（例如 fnpack CDN 无响应）
+  # 会一直占着并发组，重新打标签/重跑发布会排在后面干等。
+  cancel-in-progress: true
 
 jobs:
   build:
@@ -62,8 +64,10 @@ jobs:
         uses: actions/checkout@v7
 
       # 统一网关代理用 Go 实现（gateway/），需要 Go 工具链做 vet/test 与跨架构编译。
+      # v6 起 setup-go 已迁到 Node 24；继续用 v5 会被 runner 强制跑在 Node 24 上，
+      # 每次构建都在作业摘要里打一条 Node 20 弃用告警。
       - name: Set up Go
-        uses: actions/setup-go@v5
+        uses: actions/setup-go@v7
         with:
           go-version: 'stable'
           cache: false
@@ -394,8 +398,29 @@ jobs:
           FNPACK_BINARY="fnpack-1.3.4-linux-${{ matrix.fnpack_arch }}"
           FNPACK_URL="https://static2.fnnas.com/fnpack/${FNPACK_BINARY}"
           echo "Downloading fnpack from: $FNPACK_URL"
-          wget -q "$FNPACK_URL" -O fnpack
+          # static2.fnnas.com 偶尔会在传输中途卡住；无超时的 wget 会把整个作业挂到
+          # 作业级超时（实测 arm64 那次卡了几十分钟）。这里限时限次重试，并校验
+          # 产物确实可执行，避免把截断的文件留到 fnpack build 才炸。
+          fnpack_ok=0
+          for attempt in 1 2 3 4; do
+            rm -f fnpack
+            if timeout 120 wget -q --inet4-only --timeout=20 --tries=1 \
+                "$FNPACK_URL" -O fnpack && [ -s fnpack ]; then
+              fnpack_ok=1
+              break
+            fi
+            echo "::warning::fnpack 下载失败（第 ${attempt}/4 次），5s 后重试"
+            sleep 5
+          done
+          if [ "${fnpack_ok}" != "1" ]; then
+            echo "::error::fnpack 下载失败：${FNPACK_URL}（已重试 4 次）"
+            exit 1
+          fi
           chmod +x fnpack
+          if ! ./fnpack --version >/dev/null 2>&1; then
+            echo "::error::fnpack 无法执行：下载内容可能被截断或架构不匹配"
+            exit 1
+          fi
 
           # 仓库里 cmd/* 以 100644 入库，checkout 后没有 x 位；fnpack 按源文件权限写 tar，
           # 打包前补 +x，避免 fnOS 上 `-x $MAIN_SCRIPT` 检查失败。（必须在签名前完成，
