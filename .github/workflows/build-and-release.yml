@@ -533,12 +533,26 @@ jobs:
           CHANGELOG=$(grep -m1 "^changelog" manifest | sed 's/changelog\s*=\s*//' | sed 's/<br>/\n/g')
 
           TAG="${{ github.ref_name }}"
+          ARTIFACTS=(
+            artifacts/qBittorrent-arm64-fpk/*.fpk
+            artifacts/qBittorrent-amd64-fpk/*.fpk
+          )
 
-          echo "Publishing release..."
-          gh release create "$TAG" \
-            artifacts/qBittorrent-arm64-fpk/*.fpk \
-            artifacts/qBittorrent-amd64-fpk/*.fpk \
-            --title "$TAG" \
-            --notes "$CHANGELOG"
+          # 同一个 tag 重建/重跑时 Release 往往已经存在（手动先建过、或上一次发布
+          # 做了一半），此时 gh release create 会以 already_exists 失败，把「包都
+          # 打好了，就是发不出去」的构建卡死在这里。改成幂等：已存在就更新说明并
+          # 覆盖上传产物，不存在才创建。
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} 已存在，更新说明并覆盖上传产物..."
+            gh release edit "$TAG" --title "$TAG" --notes "$CHANGELOG"
+            gh release upload "$TAG" "${ARTIFACTS[@]}" --clobber
+          else
+            echo "Publishing release ${TAG}..."
+            gh release create "$TAG" "${ARTIFACTS[@]}" \
+              --title "$TAG" \
+              --notes "$CHANGELOG"
+          fi
+
+          echo "Release URL: $(gh release view "$TAG" --json url --jq .url)"
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

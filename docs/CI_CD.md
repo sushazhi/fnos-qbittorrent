@@ -215,6 +215,7 @@ Release 由 `build-and-release.yml` 中的 `release` job 负责，**没有单独
 - ✅ 下载两个架构的 .fpk 产物
 - ✅ 从 `manifest` 的 `changelog` 生成发布说明
 - ✅ 自动创建 GitHub Release 并附加 .fpk 包
+- ✅ 幂等发布：同一个 tag 的 Release 已存在时，改为更新说明并 `--clobber` 覆盖产物，不会因 `already_exists` 失败
 
 ### 创建发布
 
@@ -235,7 +236,7 @@ git push origin v5.3.1-1
 
 > 注意：`force` 会真实提交 manifest、打 tag 并触发构建发布；若只想预览，请改用 `dry_run`。
 
-> 由于本仓库的 Release job 不是幂等的，若对**已发布过**的版本重复触发 `force`，`gh release create` 会因 Release 已存在而失败；此时请先删除对应 Release/标签，或先递增 `manifest` 版本。
+> Release job 是幂等的：对**已发布过**的版本重复触发 `force`（或重跑同一个 tag 的构建），已有 Release 会被更新说明并覆盖上传产物，不再需要先删 Release。若要保留历史产物，仍应在 `manifest` 里递增修订号再发布。
 
 ## CI/CD 最佳实践
 
