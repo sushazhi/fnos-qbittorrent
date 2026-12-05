@@ -28,7 +28,8 @@ curl -fsSL https://developer.fnnas.com/llms.txt
 
 | 文档 | 内容 |
 |------|------|
-| [CI_CD.md](./CI_CD.md) | GitHub Actions CI/CD 配置、构建工作流、发布流程 |
+| [CI_CD.md](./CI_CD.md) | GitHub Actions CI/CD 配置、构建工作流、VueTorrent 版本锁定、发布流程 |
+| [folder-picker.md](./folder-picker.md) | fnOS 文件夹选择器的双通道实现、字段覆盖与接口 |
 | [项目 README](../README.md) | 安装、构建、网关架构、项目结构、默认配置、界面说明 |
 
 ---

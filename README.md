@@ -137,6 +137,29 @@ python build.py --force
 - 统一更新检测脚本（`app/ui/update-check.js`），同时服务于VueTorrent与原生WebUI
 - 构建产物输出到项目根目录：`qbittorrent-<版本>-<架构>.fpk`
 
+### 🧪 本地回归测试
+
+CI 在下载二进制之前会先跑格式检查、Go 单测与不依赖真机的 Python 回归测试，本地可同样执行：
+
+```bash
+# Go 网关 / MCP：格式、vet、单测
+cd gateway
+gofmt -l .            # 输出为空才通过（gofmt 本身不改退出码）
+go vet ./...
+go test ./...
+```
+
+```bash
+# shell / cmd 层回归（纯标准库，用临时目录与桩程序，无需 NAS 凭据）
+python scripts/test_main_start_recovery.py
+python scripts/test_config_key_forms.py
+python scripts/test_profile_acl.py
+python scripts/test_version_scheme.py
+python scripts/test_vuetorrent_sync.py
+```
+
+> 其余 `scripts/test_*.py` / `verify_*.py` 需要真机或 NAS 凭据（`QBT_NAS_HOST` / `QBT_NAS_USER` / `QBT_NAS_PASS`），不在 CI 中运行；目录选择器的前端回归 `scripts/test_picker_js.mjs` 需要本地安装 jsdom（缺省时打印 skip 并返回 0）。
+
 ---
 
 ## 🔄 升级与数据保留
@@ -300,19 +323,22 @@ qBittorrent WebUI API 有 100+ 端点，除上述专属工具外，`qb_api_reque
 
 ## 🔄 自动同步上游版本
 
-仓库配置了 GitHub Actions 工作流 **Monthly Upstream Sync**（`.github/workflows/monthly-upstream-sync.yml`）：
+仓库配置了 GitHub Actions 工作流 **Monthly Upstream Sync**（`.github/workflows/monthly-upstream-sync.yml`），每月末同时检查两个上游的最新 release：[`userdocs/qbittorrent-nox-static`](https://github.com/userdocs/qbittorrent-nox-static)（qBittorrent）与 [`VueTorrent/VueTorrent`](https://github.com/VueTorrent/VueTorrent)（WebUI）。
 
-- **每月最后一天**（UTC 00:00 / 北京时间 08:00）自动检查上游 [`userdocs/qbittorrent-nox-static`](https://github.com/userdocs/qbittorrent-nox-static) 的最新版本
-- **有更新** → 自动改写 `manifest`（`version` + `changelog`）→ 提交推送 → 打标签 → 触发构建并发布 Release
-- **无更新** → 不产生任何提交；但会检查当前版本是否已完整发布，若缺少远端标签或 GitHub Release 则自动补发（自愈上次的部分失败）
+- **每月最后一天**（UTC 00:00 / 北京时间 08:00）自动执行
+- **qBittorrent 有更新** → 自动改写 `manifest`（`version` + `changelog`）→ 提交推送 → 打标签 → 触发构建并发布 Release
+- **仅 VueTorrent 有更新** → 更新 `vuetorrent.version`、递增打包修订号、改写 `changelog`、同步 README 顶部徽章 → 同一个提交推送 → 打标签 → 构建发布
+- **都无更新** → 不产生任何提交；但会检查当前版本是否已完整发布，若缺少远端标签或 GitHub Release 则自动补发（自愈上次的部分失败）
+
+> `manifest` 与 `vuetorrent.version` 共同描述「这个版本号对应的包内容」，两者始终进同一个提交，避免 tag 指向一半旧一半新的状态。构建默认按 `vuetorrent.version` 下载 WebUI（不再取 latest），同一个 tag 隔几天重建得到的包内容一致。
 
 > `manifest` 的 `changelog` **只保留最新版本这一条**：每次同步都会整行覆盖，不会把历史版本的更新内容一直累加。GitHub Release 说明与 App 内「发现新版本」提示都取自这一条。
 
-> GitHub Actions 的 cron 无法直接表达「每月最后一天」，因此工作流用 `cron: '0 0 28-31 * *'` 触发，再在运行时判断「明天是否为 1 号」来收敛到真正的月末。
+> GitHub Actions 的 cron 无法直接表达「每月最后一天」，因此工作流用 `cron: '0 0 28-31 * *'` 触发，再在运行时判断「明天是否为 1 号」来收敛到真正的月末；被排队延迟到次月 1–3 号的运行也按上月末补跑。
 
-也可在 Actions 页面手动触发该工作流，`force` 可强制产生一次更新（测试用，仅手动触发有效），`dry_run` 只改 `manifest` 而不提交。
+也可在 Actions 页面手动触发该工作流，`force` 可强制产生一次 qBittorrent 更新（测试用，仅手动触发有效），`dry_run` 只改写 `manifest` / `vuetorrent.version` 而不提交。
 
-版本判定规则：
+**qBittorrent 版本判定规则**：
 
 | 上游情况 | 处理 |
 | --- | --- |
@@ -320,6 +346,15 @@ qBittorrent WebUI API 有 100+ 端点，除上述专属工具外，`qb_api_reque
 | qBittorrent 相同但上游 libtorrent 更高 | 重新打包，修订号 +1（如 `5.3.1-1` → `5.3.1-2`），changelog 记为「重新打包」 |
 | qBittorrent 相同但上游 libtorrent 更低或相同 | 无更新，跳过（降级不触发新版本） |
 | 其余 | 无更新，跳过 |
+
+**VueTorrent 版本判定规则**（以 `vuetorrent.version` 为锁定版本）：
+
+| 情况 | 处理 |
+| --- | --- |
+| 上游 latest 比锁定版本新，且本轮 qBittorrent 无更新 | `vuetorrent.version` 改为 latest，打包修订号 +1，changelog 记为「VueTorrent 升级 x → y」 |
+| 上游 latest 比锁定版本新，且本轮 qBittorrent 也有更新 | 版本号已由 qBittorrent 更新推进到 `<qbt>-1`，不再重复递增修订号，只把 VueTorrent 变化补进 changelog |
+| 上游 latest 与锁定版本相同 | 不更新 |
+| 上游 latest 低于锁定版本（上游撤回 release 等） | 不回退锁定版本，只输出告警 |
 
 **版本号规则（`x.y.z-N`）**：前三段始终等于上游 qBittorrent 版本（构建与 CI 靠它匹配上游 release tag），`-N` 是本仓库的打包修订号，同一版本线内每重新打包一次就 +1。
 
@@ -336,51 +371,52 @@ qBittorrent WebUI API 有 100+ 端点，除上述专属工具外，`qb_api_reque
 ```
 fnos-qbittorrent/
 ├── app/
-│   ├── bin/
-│   │   ├── qbittorrent-nox        # qBittorrent守护进程
-│   │   ├── qbittorrent-gateway-*  # Go反向代理（构建产物，按架构命名）
-│   │   └── qbittorrent-mcp-*      # Go MCP Server（AI客户端接入，按架构命名）
+│   ├── bin/                       # 构建产物（不入库）
+│   │   ├── qbittorrent-nox        # qBittorrent 守护进程
+│   │   ├── qbittorrent-gateway-*  # Go 反向代理（按架构命名）
+│   │   └── qbittorrent-mcp-*      # Go MCP Server（AI 客户端接入，按架构命名）
 │   └── ui/
-│       ├── vuetorrent/            # VueTorrent WebUI
+│       ├── vuetorrent/            # VueTorrent WebUI（按 vuetorrent.version 下载）
 │       ├── config                 # 应用入口配置
 │       ├── images/                # 应用图标
 │       └── update-check.js        # 更新检测脚本
 ├── gateway/                       # 网关代理 Go 源码
-│   ├── core.go                    # 共享结构与常量
-│   ├── proxy.go                   # 反向代理核心（转发/缓存/重试）
+│   ├── main.go / server.go        # 进程入口、HTTP 服务与自检
+│   ├── proxy.go                   # 反向代理核心（转发/重试）
 │   ├── ws.go                      # WebSocket 隧道
 │   ├── inject.go                  # HTML 注入与资源嵌入
+│   ├── picker.go                  # 文件夹选择器注入与授权回调页
+│   ├── cache.go                   # 静态资源 LRU 缓存
 │   ├── config.go                  # qBittorrent.conf 解析
 │   ├── api.go                     # 代理自有 /api 端点
 │   ├── update.go                  # 更新检测与 fpk 下载
 │   ├── mcp.go                     # MCP 子进程托管
-│   ├── trim.go                    # fnOS 开放 API 客户端
-│   ├── syslang.go                 # 系统语言
+│   ├── password.go / probe.go     # password-hash / probe-port 子命令
+│   ├── trim.go / syslang.go       # fnOS 开放 API 客户端、系统语言
+│   ├── log.go                     # 日志
 │   ├── internal/qbtconf/          # qBittorrent.conf 的 API Key 解析（与 MCP 共用）
 │   ├── cmd/mcp/                   # MCP 服务（JSON-RPC + 工具实现 + HTTP 层）
-│   └── assets/                    # 注入用 JS/HTML 资源
-├── cmd/
+│   └── assets/                    # 注入用 JS/HTML 资源（含选择器与回调页）
+├── cmd/                           # 应用生命周期脚本（启动/安装/配置/升级/卸载）
 │   ├── main                       # 启动/停止/重启/状态
-│   ├── install_init               # 安装前验证
-│   ├── install_callback           # 安装后配置
-│   ├── config_init                # 读取当前配置
-│   ├── config_callback            # 配置变更（用户名/密码/UI类型）
-│   ├── upgrade_init               # 升级前备份
-│   ├── upgrade_callback           # 升级后恢复
-│   ├── uninstall_init             # 卸载初始化
-│   └── uninstall_callback         # 卸载清理
+│   ├── install_* / upgrade_*      # 安装校验、升级备份与恢复
+│   ├── config_* / uninstall_*     # 配置读写、卸载清理
+│   ├── profile_acl.sh             # 权限/锁自愈
+│   └── upgrade_lock.sh            # 升级锁
 ├── config/
 │   ├── privilege                  # 权限配置
 │   └── resource                   # 资源映射
-├── wizard/
-│   ├── install                    # 安装向导
-│   ├── config                     # 配置向导（含密码修改）
-│   ├── uninstall                  # 卸载向导
-│   └── upgrade                    # 升级向导
+├── wizard/                        # 安装 / 配置 / 卸载 / 升级向导
 ├── scripts/
-│   └── check_upstream.py          # 上游版本检查（每月自动同步使用）
+│   ├── check_upstream.py          # qBittorrent 上游版本检查（月度同步）
+│   ├── check_vuetorrent.py        # VueTorrent 上游版本检查与修订号递增
+│   └── test_*.py / verify_*.py    # 本地回归测试（部分需真机凭据）
+├── docs/                          # CI_CD.md、folder-picker.md、README.md
+├── .github/workflows/             # Build and Release / Monthly Upstream Sync
 ├── build.py                       # 跨平台构建脚本（Windows/Linux/macOS）
 ├── manifest                       # 应用清单
+├── vuetorrent.version             # VueTorrent 版本锁定（构建与 CI 的事实来源）
+├── THIRD_PARTY_LICENSES.md
 └── README.md
 ```
 

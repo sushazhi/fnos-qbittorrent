@@ -417,7 +417,8 @@ jobs:
             exit 1
           fi
           chmod +x fnpack
-          if ! ./fnpack --version >/dev/null 2>&1; then
+          # fnpack 没有 --version 子命令，版本号只在 --help 头部打印
+          if ! ./fnpack --help 2>&1 | grep -qi "version"; then
             echo "::error::fnpack 无法执行：下载内容可能被截断或架构不匹配"
             exit 1
           fi
