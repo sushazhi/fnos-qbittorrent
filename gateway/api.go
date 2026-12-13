@@ -171,8 +171,7 @@ func (gw *Gateway) apiGuardOK(r *http.Request, requireToken bool) bool {
 		}
 	}
 	if !requireToken {
-		// 少数端点由浏览器直接导航访问（如更新包下载），带不了自定义头；
-		// 对这些端点只做来源校验，不放宽到「任意跨站请求」
+		// 当前所有代理自有 API 都要求页面注入的 token。
 		return true
 	}
 	got := strings.TrimSpace(r.Header.Get("X-Qbt-Token"))
@@ -820,4 +819,3 @@ func (gw *Gateway) handleMCPKeyRotate(w http.ResponseWriter) {
 	writeAPIError(w, http.StatusInternalServerError,
 		fmt.Sprintf("轮换失败 (HTTP %d)，需要 qBittorrent 5.2+ 且应用正在运行", status))
 }
-
