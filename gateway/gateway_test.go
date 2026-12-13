@@ -612,6 +612,28 @@ func TestUpdateEndpointsAreNotOwned(t *testing.T) {
 	}
 }
 
+func TestOwnedAPITokenGuard(t *testing.T) {
+	gw := newTestGW(t, "http://127.0.0.1:1", "")
+
+	r := newReq("GET", "/app/qBittorrent-VueTorrent/api/download-path", nil)
+	if w := serve(gw, r); w.Code != http.StatusForbidden {
+		t.Fatalf("missing token status = %d, want 403", w.Code)
+	}
+
+	r = newReq("GET", "/app/qBittorrent-VueTorrent/api/download-path", nil)
+	r.Header.Set("X-Qbt-Token", gw.apiToken)
+	if w := serve(gw, r); w.Code != http.StatusOK {
+		t.Fatalf("valid token status = %d, want 200: %s", w.Code, w.Body.String())
+	}
+
+	r = newReq("GET", "/app/qBittorrent-VueTorrent/api/download-path", nil)
+	r.Header.Set("X-Qbt-Token", gw.apiToken)
+	r.Header.Set("Sec-Fetch-Site", "cross-site")
+	if w := serve(gw, r); w.Code != http.StatusForbidden {
+		t.Fatalf("cross-site status = %d, want 403", w.Code)
+	}
+}
+
 func TestDownloadPathEndpoint(t *testing.T) {
 	cfg := filepath.Join(t.TempDir(), "qBittorrent.conf")
 	content := "[BitTorrent]\nSession\\DefaultSavePath=/vol1/@appshare/qbittorrent/downloads/\n"
