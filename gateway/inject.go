@@ -4,9 +4,6 @@ import (
 	"bytes"
 	"embed"
 	"encoding/json"
-	"os"
-	"path/filepath"
-	"runtime"
 	"strings"
 	"sync"
 )
@@ -15,7 +12,7 @@ import (
 //
 // assets/ 下四个文件是 Python 版里被拆出来的 _COMPAT_SCRIPT、_INJECT_SCRIPT_TEMPLATE、
 // _SYS_LANG_SCRIPT_TEMPLATE、_BOOT_PLACEHOLDER，内容固定，放进二进制后
-// 网关不再依赖 app/bin、app/ui 的部署结构（update-check.js 例外，它随前端产物更新）。
+// 网关不再依赖 app/bin、app/ui 的部署结构。
 //
 // 用 embed.FS 而不是四个 string 变量，是为了让 //go:embed 直接指向 assets/*，
 // 新增资源时只改读取处，不必再加一条指令。
@@ -26,7 +23,7 @@ var assetsFS embed.FS
 var (
 	// compatScript 是旧内核浏览器的提示脚本，插入到所有 polyfill 之前。
 	compatScript string
-	// injectTemplate 含 4 个 %s、1 个 %%、3 个 {{PREFIX}}，由 renderInjectTemplate 渲染。
+	// injectTemplate 含 2 个 %s、1 个 %%、3 个 {{PREFIX}}，由 renderInjectTemplate 渲染。
 	injectTemplate string
 	// sysLangTemplate 含 __KEY__/__MARK__/__LOCALES__/__RAW__ 四个占位。
 	sysLangTemplate string
@@ -45,10 +42,6 @@ func init() {
 }
 
 const (
-	// updateCheckMarker 是 inject 模板里留给 update-check.js 的位置。
-	updateCheckMarker = "/* __QB_UPDATE_CHECK__ */"
-	// updateCheckFallbackJS 在文件缺失时顶上，保证注入的仍是合法 JS。
-	updateCheckFallbackJS = "/* update-check.js not found */"
 
 	// vuetorrentSettingsKey 是 VueTorrent 保存 WebUI 设置的 localStorage 键，
 	// 系统语言脚本往里面写 language 字段（Python L241）。
@@ -79,32 +72,14 @@ func mustAssetString(name string) string {
 
 // injectScript 返回兼容性检测 + 前缀改写 + 首屏占位等脚本拼成的注入片段。
 //
-// 结果缓存：模板渲染和 update-check.js 读取都只做一次；该片段每处理一个
-// HTML 响应就要用一次，重复渲染纯属浪费。
+// 结果缓存：该片段每处理一个 HTML 响应就要用一次，重复渲染纯属浪费。
 func (gw *Gateway) injectScript() []byte {
 	gw.injectMu.Lock()
 	defer gw.injectMu.Unlock()
 	if gw.injectJS != nil {
 		return gw.injectJS
 	}
-	if gw.updateJS == "" {
-		gw.updateJS = readUpdateCheckJS()
-	}
-
-	// 架构/版本由平台注入，告诉前端「这是谁在跑」，与 Python L139-150 一致。
-	arch := "amd64"
-	if runtime.GOARCH == "arm64" {
-		arch = "arm64"
-	}
-	// Python 用 os.environ.get("TRIM_APPVER", "0.0.0")：变量存在但为空时用空串，
-	// 只有完全未设置才回落到 0.0.0，这里用 LookupEnv 保持同样语义。
-	version, ok := os.LookupEnv("TRIM_APPVER")
-	if !ok {
-		version = "0.0.0"
-	}
-
-	rendered := renderInjectTemplate(injectTemplate, arch, version)
-	rendered = bytes.ReplaceAll(rendered, []byte(updateCheckMarker), []byte(gw.updateJS))
+	rendered := renderInjectTemplate(injectTemplate)
 
 	// picker.js 追加在注入模板之后：它自带 <script> 包裹，且在 iframe 判断之外，
 	// 所以原生 WebUI 在独立标签页里也能拿到目录选择按钮（详见 picker.go）。
@@ -116,31 +91,21 @@ func (gw *Gateway) injectScript() []byte {
 	return out
 }
 
-// renderInjectTemplate 单次扫描渲染 inject 模板。
-//
-// 不能用 fmt.Sprintf：模板里除 4 个 %s 外还有 CSS 的 `50%%`，而 Sprintf 遇到
-// 多余的参数会生成 %!(EXTRA ...)、遇到未知动词会写乱码，和 Python 的 % 运算符
-// 语义并不一致（Python 里 %% 是转义）。这里只实现两条规则：
-//
-//	%% -> %
-//	%s -> 依次取 arch、version、appPrefix、appPrefix
-//
-// 其余字节原样输出；参数用尽后残留的 %s 也原样保留，绝不 panic（请求路径红线）。
-// 最后替换 {{PREFIX}}：它不是 % 占位符，Python 版是模板里预先写死的字面占位。
-func renderInjectTemplate(tmpl, arch, version string) []byte {
-	args := [...]string{arch, version, appPrefix, appPrefix}
+// renderInjectTemplate 单次扫描渲染 inject 模板；两个 %s 都是应用路径前缀。
+func renderInjectTemplate(tmpl string) []byte {
+	args := [...]string{appPrefix, appPrefix}
 	out := make([]byte, 0, len(tmpl)+2*len(appPrefix))
 	next := 0
 	for i := 0; i < len(tmpl); i++ {
-		c := tmpl[i]
-		if c != '%' || i+1 >= len(tmpl) {
-			out = append(out, c)
+		ch := tmpl[i]
+		if ch != '%' || i+1 >= len(tmpl) {
+			out = append(out, ch)
 			continue
 		}
 		switch tmpl[i+1] {
 		case '%':
 			out = append(out, '%')
-			i++ // 吃掉第二个 %
+			i++
 		case 's':
 			if next < len(args) {
 				out = append(out, args[next]...)
@@ -148,33 +113,12 @@ func renderInjectTemplate(tmpl, arch, version string) []byte {
 			} else {
 				out = append(out, "%s"...)
 			}
-			i++ // 吃掉 s
+			i++
 		default:
-			// 未知动词按字面保留，避免把后面的脚本内容吃掉
-			out = append(out, c)
+			out = append(out, ch)
 		}
 	}
 	return bytes.ReplaceAll(out, []byte("{{PREFIX}}"), []byte(appPrefix))
-}
-
-// readUpdateCheckJS 读取 UI 目录下的 update-check.js（只在首次构建注入脚本时读）。
-//
-// 该文件随前端产物发布、不在二进制里：路径为可执行文件目录的 ../ui/update-check.js
-// （Python 用脚本自身的 __file__ 定位，Go 用可执行文件路径等价替换）。
-// 读不到时用占位注释，页面照常工作，只是检查更新按钮不生效。
-func readUpdateCheckJS() string {
-	exe, err := os.Executable()
-	if err != nil {
-		logf("locate executable for update-check.js failed: %v", err)
-		return updateCheckFallbackJS
-	}
-	p := filepath.Join(filepath.Dir(exe), "..", "ui", "update-check.js")
-	b, err := os.ReadFile(p)
-	if err != nil {
-		logf("read %s failed, update check disabled: %v", p, err)
-		return updateCheckFallbackJS
-	}
-	return string(b)
 }
 
 // sysLangScript 返回首屏系统语言注入脚本（构建一次后复用）。
