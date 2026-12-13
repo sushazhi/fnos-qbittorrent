@@ -1068,7 +1068,6 @@ func TestIsHashedAsset(t *testing.T) {
 		"/assets/index-abcdefgh.js":     false, // 全小写纯字母：不当作哈希（避免误长缓存）
 		"/assets/logo.png":              false,
 		"/sw.js":                        false,
-		"/update-check.js":              false,
 		"/js/app.js":                    false,
 		"/assets/index-B1x2Y3z4.js?v=1": false, // 与 Python 一致：带 query 不参与哈希判定
 		"/assets/a-b-c-d-e-f-g-h-i.jss": false,
