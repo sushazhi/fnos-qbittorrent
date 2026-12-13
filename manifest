@@ -25,4 +25,4 @@ desktop_uidir = ui
 desktop_applaunchname = qBittorrent-VueTorrent.App
 
 # 更新日志
-changelog = v5.3.1-2<br>1. 包名改为 qBittorrent-VueTorrent<br>2. 旧版数据自动迁移<br>3. 移除原生 WebUI 的目录选择按钮，请直接输入路径
+changelog = v5.3.1-2<br>1. 包名改为 qBittorrent-VueTorrent<br>2. 旧版数据自动迁移<br>3. 移除原生 WebUI 的目录选择按钮，直接输入路径<br>4. 原生 WebUI 对话框不再弹窗
