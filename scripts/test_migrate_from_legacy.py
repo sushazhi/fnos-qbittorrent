@@ -681,10 +681,8 @@ LEGACY_SCAN_FILES = [
     "cmd/uninstall_callback",
     "cmd/uninstall_init",
     "app/ui/config",
-    "app/ui/update-check.js",
     "manifest",
     "gateway/core.go",
-    "gateway/update.go",
     "gateway/inject.go",
     "gateway/proxy.go",
 ]
