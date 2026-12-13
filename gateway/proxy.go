@@ -436,7 +436,7 @@ func rawRequestTarget(r *http.Request) string {
 
 // stripAppPrefix 复刻 Python 的 _strip_prefix。
 //
-// "/app/qbittorrent?x=1" 会剥成 "?x=1"，必须补回 "/" 再交给后端，
+// "/app/<appname>?x=1" 会剥成 "?x=1"，必须补回 "/" 再交给后端，
 // 否则上游会收到一个以 ? 开头的畸形请求目标。
 func stripAppPrefix(target string) string {
 	if !strings.HasPrefix(target, appPrefix) {

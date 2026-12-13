@@ -2,8 +2,14 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -46,6 +52,76 @@ func tail(s string, n int) string {
 	return s[len(s)-n:]
 }
 
+// TestPickerStandaloneGuard 原生 WebUI 是独立标签页，那里不提供目录选择：
+// 没有宿主桥，而平台的 pickUserFile 在应用已有授权目录时会直接返回已授权目录
+// （官方文档原话），挑不了新目录。所以 scanNative 必须整体跳过，
+// 也不许再出现自建目录浏览器（/api/list-dir）那条路。
+func TestPickerStandaloneGuard(t *testing.T) {
+	gw := newTestGW(t, "http://127.0.0.1:1", "")
+	script := string(gw.injectScript())
+
+	if !strings.Contains(script, "function scanNative(root) {") {
+		t.Fatal("scanNative missing")
+	}
+	scan := script[strings.Index(script, "function scanNative(root) {"):]
+	scan = scan[:strings.Index(scan, "\n  }")]
+	if !strings.Contains(scan, "if (STANDALONE_WEB) { return; }") {
+		t.Error("scanNative must skip standalone pages (no picker in native WebUI)")
+	}
+	for _, banned := range []string{"/api/list-dir", "openBrowser", "qb-pick-panel"} {
+		if strings.Contains(script, banned) {
+			t.Errorf("built-in directory browser must be gone, found %q", banned)
+		}
+	}
+}
+
+// TestPickerUsesManifestAppName appName 必须是 manifest 里的包名。写死成旧的
+// "qbittorrent" 时，/app-auth 会把请求判成「非本机应用」，授权页秒退并回
+// access_denied —— 表现就是点目录按钮不弹授权窗口、只提示没有授权。
+func TestPickerUsesManifestAppName(t *testing.T) {
+	gw := newTestGW(t, "http://127.0.0.1:1", "")
+	script := string(gw.injectScript())
+
+	if strings.Contains(script, `var APP_NAME = "qbittorrent"`) {
+		t.Fatal("picker hardcodes appName=qbittorrent; /app-auth will reject it")
+	}
+	if !strings.Contains(script, "PREFIX.replace(/^\\/app\\//") {
+		t.Error("picker must derive appName from the gateway prefix")
+	}
+	if !strings.Contains(script, `appName=" + encodeURIComponent(APP_NAME)`) {
+		t.Error("auth URL must use APP_NAME")
+	}
+}
+
+// TestPickerAuthorizeFallbacks 锁定补授权链路的三个关键行为：
+//  1. 能不能直调按宿主方法表判断（Penpal shim 无条件定义 authorize*，typeof 一律为
+//     function，老宿主会被误判成「支持」，调过去必然失败）；
+//  2. 直调结果按官方文档的 AppBridgeResponse<string[]> 解析（code=0 且 data 非空），
+//     不能按布尔判断，否则授权成功也会被当成「没结论」再弹一次授权页；
+//  3. 弹窗被宿主拦掉时给可复制的授权链接，并在用户于另一个标签页完成授权后
+//     轮询写探针自动回填。
+func TestPickerAuthorizeFallbacks(t *testing.T) {
+	gw := newTestGW(t, "http://127.0.0.1:1", "")
+	script := string(gw.injectScript())
+
+	for _, want := range []string{
+		"sdk.has(method)",
+		"res.data.length > 0",
+		"popup-blocked",
+		"打开授权页",
+		"pollWritable",
+		"blockedAt",
+		"check-dir 失败现场",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("picker script missing %q", want)
+		}
+	}
+	if strings.Contains(script, `typeof sdk[method] === "function"`) {
+		t.Error("direct authorize must be gated by sdk.has, not typeof")
+	}
+}
+
 // TestPickerInjectedIntoProxiedHTML 确认代理返回的 HTML（VueTorrent 首页、
 // 原生 UI 的对话框页等）都带上了选择器脚本，而不只是 injectScript 本身。
 func TestPickerInjectedIntoProxiedHTML(t *testing.T) {
@@ -57,7 +133,7 @@ func TestPickerInjectedIntoProxiedHTML(t *testing.T) {
 	defer upstream.Close()
 	gw := newTestGW(t, upstream.URL, "")
 
-	w := serve(gw, newReq("GET", "/app/qbittorrent/", nil))
+	w := serve(gw, newReq("GET", "/app/qBittorrent-VueTorrent/", nil))
 	if w.Code != http.StatusOK {
 		t.Fatalf("status = %d", w.Code)
 	}
@@ -77,7 +153,7 @@ func TestPickerInjectedIntoProxiedHTML(t *testing.T) {
 // 且带 no-store 与收紧的 CSP。
 func TestPickCallbackRoute(t *testing.T) {
 	gw := newTestGW(t, "http://127.0.0.1:1", "")
-	target := "/app/qbittorrent/__qb-pick-callback.html" +
+	target := "/app/qBittorrent-VueTorrent/__qb-pick-callback.html" +
 		"?status=success&state=abc123&method=pickUserFile&path=%5B%22%2Fvol1%2F1000%2Fdl%22%5D"
 
 	r := newReq("GET", target, nil)
@@ -133,34 +209,34 @@ func TestConvertPathEndpoint(t *testing.T) {
 	}
 
 	// 缺 token → 403
-	if w := serve(gw, newReq("POST", "/app/qbittorrent/api/convert-path", strings.NewReader(`{"path":"/vol1/1000"}`))); w.Code != http.StatusForbidden {
+	if w := serve(gw, newReq("POST", "/app/qBittorrent-VueTorrent/api/convert-path", strings.NewReader(`{"path":"/vol1/1000"}`))); w.Code != http.StatusForbidden {
 		t.Fatalf("missing token status = %d", w.Code)
 	}
 	// 跨站 → 403
-	r := withToken("POST", "/app/qbittorrent/api/convert-path", `{"path":"/vol1/1000"}`)
+	r := withToken("POST", "/app/qBittorrent-VueTorrent/api/convert-path", `{"path":"/vol1/1000"}`)
 	r.Header.Set("Sec-Fetch-Site", "cross-site")
 	if w := serve(gw, r); w.Code != http.StatusForbidden {
 		t.Fatalf("cross-site status = %d", w.Code)
 	}
 	// 非 POST → 405
-	if w := serve(gw, withToken("GET", "/app/qbittorrent/api/convert-path", "")); w.Code != http.StatusMethodNotAllowed {
+	if w := serve(gw, withToken("GET", "/app/qBittorrent-VueTorrent/api/convert-path", "")); w.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("GET status = %d", w.Code)
 	}
 	// 非法 JSON → 400
-	if w := serve(gw, withToken("POST", "/app/qbittorrent/api/convert-path", "not-json")); w.Code != http.StatusBadRequest {
+	if w := serve(gw, withToken("POST", "/app/qBittorrent-VueTorrent/api/convert-path", "not-json")); w.Code != http.StatusBadRequest {
 		t.Fatalf("bad json status = %d", w.Code)
 	}
 	// 相对路径 → 400
-	if w := serve(gw, withToken("POST", "/app/qbittorrent/api/convert-path", `{"path":"relative/dir"}`)); w.Code != http.StatusBadRequest {
+	if w := serve(gw, withToken("POST", "/app/qBittorrent-VueTorrent/api/convert-path", `{"path":"relative/dir"}`)); w.Code != http.StatusBadRequest {
 		t.Fatalf("relative path status = %d", w.Code)
 	}
 	// 控制字符 → 400
-	if w := serve(gw, withToken("POST", "/app/qbittorrent/api/convert-path", `{"path":"/vol1/a\nb"}`)); w.Code != http.StatusBadRequest {
+	if w := serve(gw, withToken("POST", "/app/qBittorrent-VueTorrent/api/convert-path", `{"path":"/vol1/a\nb"}`)); w.Code != http.StatusBadRequest {
 		t.Fatalf("control char status = %d", w.Code)
 	}
 
 	// 正常：fnOS 开放 API 不可用时降级为原路径，接口仍然成功
-	w := serve(gw, withToken("POST", "/app/qbittorrent/api/convert-path", `{"path":"/vol1/1000/demo"}`))
+	w := serve(gw, withToken("POST", "/app/qBittorrent-VueTorrent/api/convert-path", `{"path":"/vol1/1000/demo"}`))
 	if w.Code != http.StatusOK {
 		t.Fatalf("valid path status = %d: %s", w.Code, w.Body.String())
 	}
@@ -202,11 +278,148 @@ func TestValidReadablePath(t *testing.T) {
 // 后端指向不可达地址时仍应 200，且不产生 upstream 请求日志。
 func TestPickCallbackNotProxied(t *testing.T) {
 	gw := newTestGW(t, "http://127.0.0.1:1", "")
-	if w := serve(gw, newReq("GET", "/app/qbittorrent/__qb-pick-callback.html", nil)); w.Code != http.StatusOK {
+	if w := serve(gw, newReq("GET", "/app/qBittorrent-VueTorrent/__qb-pick-callback.html", nil)); w.Code != http.StatusOK {
 		t.Fatalf("callback without query status = %d", w.Code)
 	}
 	// 形似回调页的其它路径仍需转发（不能被前缀匹配吞掉）
-	if w := serve(gw, newReq("GET", "/app/qbittorrent/__qb-pick-callback.html.bak", nil)); w.Code != http.StatusBadGateway {
+	if w := serve(gw, newReq("GET", "/app/qBittorrent-VueTorrent/__qb-pick-callback.html.bak", nil)); w.Code != http.StatusBadGateway {
 		t.Fatalf("lookalike path status = %d, want 502 from upstream", w.Code)
+	}
+}
+
+// TestCheckDirEndpoint 验证选择后的写探针：来源校验、路径校验、以及真写结论。
+func TestCheckDirEndpoint(t *testing.T) {
+	gw := newTestGW(t, "http://127.0.0.1:1", "")
+	const target = "/app/qBittorrent-VueTorrent/api/check-dir"
+
+	withToken := func(method, body string) *http.Request {
+		r := newReq(method, target, strings.NewReader(body))
+		r.Header.Set("X-Qbt-Token", gw.apiToken)
+		r.Header.Set("Content-Type", "application/json")
+		return r
+	}
+	probe := func(t *testing.T, path string) checkDirResp {
+		t.Helper()
+		body, err := json.Marshal(struct {
+			Path string `json:"path"`
+		}{Path: path})
+		if err != nil {
+			t.Fatalf("marshal: %v", err)
+		}
+		w := serve(gw, withToken("POST", string(body)))
+		if w.Code != http.StatusOK {
+			t.Fatalf("check-dir(%q) status = %d: %s", path, w.Code, w.Body.String())
+		}
+		var resp checkDirResp
+		if err := json.Unmarshal(w.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("check-dir(%q) bad json: %v", path, err)
+		}
+		if !resp.Success {
+			t.Fatalf("check-dir(%q) success = false", path)
+		}
+		return resp
+	}
+
+	// --- 鉴权 / 方法 / 参数 ---
+	if w := serve(gw, newReq("POST", target, strings.NewReader(`{"path":"/tmp"}`))); w.Code != http.StatusForbidden {
+		t.Fatalf("missing token status = %d", w.Code)
+	}
+	r := withToken("POST", `{"path":"/tmp"}`)
+	r.Header.Set("Sec-Fetch-Site", "cross-site")
+	if w := serve(gw, r); w.Code != http.StatusForbidden {
+		t.Fatalf("cross-site status = %d", w.Code)
+	}
+	if w := serve(gw, withToken("GET", "")); w.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("GET status = %d", w.Code)
+	} else if allow := w.Header().Get("Allow"); !strings.Contains(allow, "POST") {
+		t.Errorf("Allow = %q", allow)
+	}
+	if w := serve(gw, withToken("POST", "")); w.Code != http.StatusBadRequest {
+		t.Fatalf("empty body status = %d", w.Code)
+	}
+	if w := serve(gw, withToken("POST", "not-json")); w.Code != http.StatusBadRequest {
+		t.Fatalf("bad json status = %d", w.Code)
+	}
+	for _, bad := range []string{`{"path":"relative/dir"}`, `{"path":""}`, `{"path":"/vol1/a\nb"}`} {
+		if w := serve(gw, withToken("POST", bad)); w.Code != http.StatusBadRequest {
+			t.Errorf("bad path %s status = %d, want 400", bad, w.Code)
+		}
+	}
+
+	// --- 目录不存在：接口仍然成功，但结论是 ok=false ---
+	// 这里用固定的 POSIX 路径：网关只接受 / 开头的绝对路径（fnOS 侧语义），
+	// 因此 Windows 上开发时也让这条走 HTTP 层，验证「失败也返回 200 + 结构化原因」。
+	if resp := probe(t, "/qb-pick-test-no-such-dir-9f3a"); resp.OK || resp.Errno != probeErrNoent {
+		t.Errorf("missing dir: ok=%v errno=%q", resp.OK, resp.Errno)
+	}
+	if resp := probe(t, "/"); resp.Success != true {
+		t.Errorf("root: success = %v", resp.Success)
+	}
+}
+
+// TestProbeDirWritable 直接验证写探针本身（不经过 HTTP）：真实临时目录、
+// 不存在的路径、普通文件、只读目录，并确认探针文件不残留。
+func TestProbeDirWritable(t *testing.T) {
+	dir := t.TempDir()
+	if ok, errno, msg := probeDirWritable(dir); !ok || errno != "" || msg != "" {
+		t.Fatalf("writable dir: ok=%v errno=%q msg=%q", ok, errno, msg)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("read dir: %v", err)
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), probeFilePrefix) {
+			t.Fatalf("probe file left behind: %s", e.Name())
+		}
+	}
+
+	missing := filepath.Join(t.TempDir(), "nope")
+	if ok, errno, _ := probeDirWritable(missing); ok || errno != probeErrNoent {
+		t.Errorf("missing dir: ok=%v errno=%q", ok, errno)
+	}
+
+	regular := filepath.Join(t.TempDir(), "seed.torrent")
+	if err := os.WriteFile(regular, []byte("d4:infod4:name1:xee"), 0o644); err != nil {
+		t.Fatalf("write fixture: %v", err)
+	}
+	if ok, errno, _ := probeDirWritable(regular); ok || errno != probeErrNotDir {
+		t.Errorf("regular file: ok=%v errno=%q", ok, errno)
+	}
+
+	// 只读目录：root 会绕过权限位，跳过断言
+	if runtime.GOOS != "windows" && os.Geteuid() != 0 {
+		ro := t.TempDir()
+		if err := os.Chmod(ro, 0o555); err != nil {
+			t.Fatalf("chmod: %v", err)
+		}
+		defer func() { _ = os.Chmod(ro, 0o755) }()
+		ok, errno, _ := probeDirWritable(ro)
+		if ok {
+			t.Logf("read-only dir reported writable (ACL/root?), skip")
+		} else if errno != probeErrAccess {
+			t.Errorf("read-only dir errno = %q, want %q", errno, probeErrAccess)
+		}
+	}
+}
+
+// TestClassifyProbeErr 覆盖错误分类：前端按这些代号选提示文案，代号不能漂。
+func TestClassifyProbeErr(t *testing.T) {
+	cases := []struct {
+		err  error
+		want string
+	}{
+		{nil, ""},
+		{fmt.Errorf("open /vol1/x: %w", fs.ErrNotExist), probeErrNoent},
+		{fmt.Errorf("open /vol1/x: %w", fs.ErrPermission), probeErrAccess},
+		{errors.New("mkdir /vol1/x: read-only file system"), probeErrReadOnly},
+		{errors.New("write /vol1/x: no space left on device"), probeErrNoSpace},
+		{errors.New("open /vol1/x: not a directory"), probeErrNotDir},
+		{errors.New("some io error"), probeErrOther},
+	}
+	for _, c := range cases {
+		if got := classifyProbeErr(c.err); got != c.want {
+			t.Errorf("classifyProbeErr(%v) = %q, want %q", c.err, got, c.want)
+		}
 	}
 }

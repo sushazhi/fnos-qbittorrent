@@ -143,7 +143,7 @@ python3 scripts/check_vuetorrent.py --latest 2.39.0 --write
 
 ### 触发条件
 
-- 推送 `v*` 标签（例如 `v5.3.1-1`）
+- 推送 `v*` 标签（例如 `v5.3.1-3`）
 - 创建 Pull Request 到 `main` / `develop` / `test`
 - 手动触发（默认使用 `vuetorrent.version` 锁定的版本，也可手动指定）
 - 被 Monthly Upstream Sync 通过 `gh workflow run` 触发（此时 `github.ref` 为该 tag，因此也会创建 Release）
@@ -182,7 +182,7 @@ python3 scripts/check_vuetorrent.py --latest 2.39.0 --write
 ### 构建产物
 
 每次构建会生成：
-- `qbittorrent-{version}-{arch}.fpk` - fnOS 安装包（amd64 与 arm64 各一个）
+- `qBittorrent-VueTorrent-{version}-{arch}.fpk` - fnOS 安装包（amd64 与 arm64 各一个）
 - `qbittorrent-nox` - 二进制文件（构建过程中使用）
 
 ### 下载构建产物
@@ -222,8 +222,8 @@ Release 由 `build-and-release.yml` 中的 `release` job 负责，**没有单独
 #### 方法 1: 手动推送标签
 
 ```bash
-git tag -a v5.3.1-1 -m "Release version 5.3.1-1"
-git push origin v5.3.1-1
+git tag -a v5.3.1-3 -m "Release version 5.3.1-3"
+git push origin v5.3.1-3
 ```
 
 #### 方法 2: 由 Monthly Upstream Sync 自动完成
@@ -258,7 +258,7 @@ git push origin v5.3.1-1
 
 1. 修改 `manifest` 的 `version` 与 `changelog`（若是纯 VueTorrent 更新，同时把 `vuetorrent.version` 改成目标版本，并把修订号 +1）
 2. 合并到 main
-3. 推送同名标签（`git push origin v5.3.1-2`）
+3. 推送同名标签（`git push origin v5.3.1-3`）
 4. `build-and-release.yml` 自动构建并创建 GitHub Release
 
 ### 故障排查
@@ -323,7 +323,7 @@ NODE_PATH=/tmp/qb-picker/node_modules node scripts/test_picker_js.mjs
 ```
 
 未安装 jsdom 时脚本打印 skip 并返回 0。后端侧（注入内容、回调页响应头、
-`/api/convert-path` 校验与降级）由 `gateway/picker_test.go` 随 `go test ./...` 覆盖。
+`/api/convert-path` 校验与降级、`/api/check-dir` 写探针）由 `gateway/picker_test.go` 随 `go test ./...` 覆盖。
 
 ### 使用 act 本地测试 Actions
 

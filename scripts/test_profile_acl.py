@@ -127,10 +127,70 @@ def test_clean_lock():
         shutil.rmtree(root, ignore_errors=True)
 
 
+def test_ensure_exec_bits():
+    """qbt_ensure_exec_bits：0666 打包产物补回可执行位（网关靠 x 位才会被拉起）"""
+    import shlex
+    root = tempfile.mkdtemp(prefix="qbt-exec-")
+    try:
+        bindir = os.path.join(root, "bin")
+        cmddir = os.path.join(root, "cmd")
+        os.makedirs(bindir)
+        os.makedirs(cmddir)
+        files = {
+            "gateway": os.path.join(bindir, "qbittorrent-gateway-amd64"),
+            "nox": os.path.join(bindir, "qbittorrent-nox"),
+            "main": os.path.join(cmddir, "main"),
+        }
+        for p in files.values():
+            with open(p, "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\nexit 0\n")
+            os.chmod(p, 0o644)  # 模拟 fnpack 在 Windows 上写出的无 x 位文件
+
+        # 先问一下 bash：这些文件在它眼里本来是不是可执行的。
+        # 为什么要问：Windows/Cygwin 没有 POSIX x 位模型，0644 也可能被判为可执行，
+        # 那样 helper 就不需要（也不会）补位。断言必须按真实前提来，否则换个平台就红。
+        probe = (
+            "for f in %s; do [ -x \"$f\" ] && echo \"PRE_X $f\" || echo \"PRE_NO $f\"; done\n"
+            % " ".join(shlex.quote(p) for p in files.values())
+        )
+        pre = subprocess.run(["bash", "-c", probe], capture_output=True, text=True).stdout
+        need_fix = any(line.startswith("PRE_NO ") for line in pre.splitlines())
+
+        # 断言全部在 bash 里做（[ -x ]），避免 Windows 上 os.access 语义不同导致误判
+        script = (
+            ". %s\n"
+            "qbt_ensure_exec_bits %s %s\n"
+            "for f in %s; do [ -x \"$f\" ] && echo \"X_OK $f\" || echo \"NO_X $f\"; done\n"
+            % (shlex.quote(HELPER), shlex.quote(bindir), shlex.quote(cmddir),
+               " ".join(shlex.quote(p) for p in files.values()))
+        )
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        check("退出码为 0", r.returncode == 0, r.stderr)
+        if need_fix:
+            check("有补位日志", "已补可执行位" in r.stdout, r.stdout)
+        else:
+            check("平台本身认为已可执行，无需补位（跳过补位日志断言）", True)
+        for name, p in files.items():
+            check("%s 可执行（[ -x ] 为真）" % name, ("X_OK " + p) in r.stdout, r.stdout)
+
+        # 幂等：已经是可执行的文件不再重复统计，也不该报错
+        r2 = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+        check("重复调用退出码为 0", r2.returncode == 0, r2.stderr)
+        check("重复调用不再报补位", "已补可执行位" not in r2.stdout, r2.stdout)
+
+        # 目录不存在时静默跳过（生命周期脚本可能在裁剪过的环境里调用）
+        r3 = subprocess.run(["bash", "-c", ". %s\nqbt_ensure_exec_bits %s\n" % (
+            shlex.quote(HELPER), shlex.quote(os.path.join(root, "nope")))],
+            capture_output=True, text=True)
+        check("目录不存在时退出码为 0", r3.returncode == 0, r3.stderr)
+    finally:
+        shutil.rmtree(root, ignore_errors=True)
+
+
 def main():
     print("profile_acl.sh 回归测试")
     print("=" * 60)
-    for fn in (test_repair_acl, test_clean_lock):
+    for fn in (test_repair_acl, test_clean_lock, test_ensure_exec_bits):
         print(fn.__name__ + "  " + (fn.__doc__ or "").strip())
         fn()
     print("=" * 60)

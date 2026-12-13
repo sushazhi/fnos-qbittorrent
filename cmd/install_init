@@ -13,6 +13,55 @@ log_error() {
     fi
 }
 
+# ---------------------------------------------------------------------------
+# [1] 旧包名数据迁移（必须最先执行）
+#
+# appname 从 qbittorrent 改成 qBittorrent-VueTorrent 后，fnOS 视其为另一个应用，
+# 会给新包分配全新的 @appdata/qBittorrent-VueTorrent；老用户的种子（BT_backup）、
+# 设置（qBittorrent.conf）还都在 @appdata/qbittorrent。应用中心里没有
+# 「旧包 -> 新包」的升级路径，不迁移的话用户装完新包只会看到空任务列表。
+#
+# 迁移脚本幂等：新目录已有真实下载任务就跳过，重复安装不会覆盖用户数据。
+#
+# ⚠️ 定位脚本不能用 ${TRIM_APPDEST}/cmd/...：
+#    TRIM_APPDEST 是「已安装的 target 目录」= /vol{n}/@appcenter/{appname}，
+#    那里只有 app/ 的内容（bin/config/ui），**没有 cmd/**。
+#    生命周期脚本实际位于 /var/apps/{appname}/cmd/，与本脚本同目录。
+#    用 $0 取自身目录是最可靠的定位方式（安装期与运行期都成立）。
+# ⚠️ 包内 cmd/* 不带执行位（fnOS 用 sh 调起），所以只判存在，用 bash 执行。
+# ---------------------------------------------------------------------------
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+MIGRATE_BIN="${SCRIPT_DIR}/migrate_from_qbittorrent"
+if [ ! -f "$MIGRATE_BIN" ]; then
+    APP_CMD_ROOT="$(dirname "$SCRIPT_DIR")/cmd"
+    for cand in "/var/apps/qBittorrent-VueTorrent/cmd/migrate_from_qbittorrent" \
+                "${APP_CMD_ROOT}/migrate_from_qbittorrent"; do
+        if [ -f "$cand" ]; then
+            MIGRATE_BIN="$cand"
+            break
+        fi
+    done
+fi
+
+if [ -f "$MIGRATE_BIN" ]; then
+    # 迁移失败不阻断安装：一个空应用仍是可用状态，且旧数据原样保留。
+    # 注意：fnOS 下新旧包以不同 uid 运行，@appdata/<旧包名> 对新应用不可读是**设计使然**，
+    # 脚本无法绕过。此时迁移脚本返回非 0，这里必须把「用户自己能做的下一步」写进日志，
+    # 否则用户只会看到空任务列表却毫无线索（真机踩过）。
+    if ! bash "$MIGRATE_BIN"; then
+        log_error "警告：旧包名（qbittorrent）数据迁移未完成，新版本看不到原有下载任务；旧数据仍完整保留，未被改动"
+        log_error "处理方式（不需要 root/终端）：在 fnOS 文件管理里进入共享目录 @appshare/qbittorrent，把旧应用的 qBittorrent/ 目录整个复制到 .legacy-import/ 下（不要放 .data_backup，那是升级流程会清空的目录），再回应用中心把本应用停止并启动一次即可自动迁移"
+        echo "旧数据迁移未完成（旧数据已原样保留，不影响安装）"
+        echo "请在文件管理中把旧数据复制到 @appshare/qbittorrent/.legacy-import/ 后重启本应用（详见 README「包名变更」一节）"
+    fi
+else
+    log_error "警告：未找到迁移脚本（已尝试 ${SCRIPT_DIR} 与 /var/apps/qBittorrent-VueTorrent/cmd）"
+    echo "旧包名数据迁移跳过：找不到 migrate_from_qbittorrent"
+fi
+
+# ---------------------------------------------------------------------------
+# [2] 下载目录校验
+# ---------------------------------------------------------------------------
 SAVE_PATH="${wizard_save_path:-/vol1/@appshare/qbittorrent/downloads/}"
 
 echo "Checking save path: $SAVE_PATH"

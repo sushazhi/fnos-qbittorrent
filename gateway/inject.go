@@ -284,7 +284,7 @@ func (gw *Gateway) rewriteHTML(data []byte) []byte {
 		}
 	}
 
-	// 2) 绝对路径改写：/foo -> /app/qbittorrent/foo
+	// 2) 绝对路径改写：/foo -> /app/<appname>/foo
 	data = rewriteHTMLAttrs(data)
 
 	// 3) 首屏占位放在 </body> 之前；没有 </body>（片段/异常页面）就追加。
@@ -327,9 +327,9 @@ func bodyOpenTagEnd(data []byte) int {
 // rewriteHTMLAttrs 把根相对路径改写成带应用前缀的路径。
 //
 // 对应 Python 的 _RE_HTML_ATTR = (src|href|action)=(["'])/(?!/?(?:app|cgi)/)，
-// 替换为 \1=\2/app/qbittorrent/。RE2 没有前瞻，这里手写扫描：
+// 替换为 \1=\2/app/<appname>/。RE2 没有前瞻，这里手写扫描：
 // 命中「属性名 + 引号 + /」后，再看 '/' 之后是否已经是 app/ 或 cgi/ 前缀，
-// 已带前缀的保持原样，避免出现 /app/qbittorrent/app/qbittorrent/... 的双前缀。
+// 已带前缀的保持原样，避免出现 /app/<appname>/app/<appname>/... 的双前缀。
 func rewriteHTMLAttrs(data []byte) []byte {
 	prefix := []byte(appPrefix + "/")
 	out := make([]byte, 0, len(data)+64)
@@ -368,7 +368,7 @@ func rewriteHTMLAttrs(data []byte) []byte {
 			continue
 		}
 		out = append(out, data[i:q+1]...) // 属性名 + '=' + 引号（不含被替换掉的 '/'）
-		out = append(out, prefix...)      // /app/qbittorrent/
+		out = append(out, prefix...)      // /app/<appname>/
 		i = q + 2                         // 匹配到 quote 后的那个 '/' 为止，后面继续逐字节拷贝
 	}
 	return out

@@ -1,0 +1,1024 @@
+#!/bin/bash
+# cmd/migrate_from_qbittorrent - 从旧包名 qbittorrent 迁移历史数据（appname 改名的兼容代码）
+#
+# 为什么需要它
+#   包标识（manifest 的 appname）从 qbittorrent 改成 qBittorrent-VueTorrent 后，
+#   fnOS 视其为**另一个应用**：新包拿到全新的 @appdata/qBittorrent-VueTorrent，
+#   而老用户的种子（BT_backup）、设置（qBittorrent.conf）、MCP 配置都还在
+#   @appdata/qbittorrent 里。应用中心没有「旧包 -> 新包」的升级路径 —— 用户只会
+#   走一次「安装」，装完看到空任务列表，以为数据被删了。本脚本就是补这一步。
+#
+# 迁移什么、不动什么
+#   迁移：应用私有数据目录（@appdata/<包名>）里的全部内容 —— profile 下的
+#         qBittorrent/config（qBittorrent.conf、mcp.conf）与 qBittorrent/data
+#         （BT_backup 种子与 fastresume、GeoDB 等），隐藏文件一并带上。
+#   不动：@appshare/qbittorrent 下的下载文件。那里是真实下载的内容，种子里记的是
+#         绝对路径，挪动会打断做种；而且 fnOS 只删 @appdata/<包名>，@appshare 在
+#         卸载旧包后依然保留。新包的默认下载目录继续指向同一个
+#         @appshare/qbittorrent，老用户的文件「原地就能用」。
+#
+# 与 fnos-transmission 的 cmd/migrate_from_transmission 同一套做法：
+#   幂等（新目录已有真实任务就跳过）/ 旧数据只读 / 先落临时目录自检再落位 /
+#   每次运行留记录 + 落迁移标记 / 有截止版本，越过就退役。
+#
+# 手动排查用：
+#   bash /var/apps/qBittorrent-VueTorrent/cmd/migrate_from_qbittorrent
+#   bash /var/apps/qBittorrent-VueTorrent/cmd/migrate_from_qbittorrent --force
+#   cat /vol1/@appshare/qbittorrent/.migrate.log        # 运行记录（跨卸载保留）
+#   cat ${TRIM_PKGVAR}/.migrated_from_qbittorrent       # 数据目录内的迁移来源标记
+
+APP_NAME="qBittorrent-VueTorrent"
+OLD_APPNAME="qbittorrent"
+
+# 迁移功能的截止版本：按「上游版本」判断，即应用版本里代表 qBittorrent 上游的那几段
+# （本项目版本号形如 5.3.1-1，-N 是本站修订号，前三段 5.3.1 就是上游版本）。
+#
+# 退役条件：上游发布 **5.3.1 之后的第二个版本** 时退役。
+#   当前上游版本线是 5.3.1，按现行的 x.y.z 节奏：第一个是 5.3.2、第二个是 5.3.3。
+#   脚本的判定是「上游 > 截止版本 即退役」，所以截止版本取 5.3.2：
+#     5.3.1 / 5.3.2（含 -N 修订号）        -> 仍生效
+#     5.3.3、5.3.10、5.4.0、6.0.0（越过）   -> 退役，打印提醒并跳过
+#   上游若跳过 5.3.2 直接发 5.4.0，会提前退役——那是更保守的方向，可以接受。
+#   判定按「逐段数值比较」，不是字符串比较（5.3.10 > 5.3.2 成立）。
+MIGRATE_UNTIL_UPSTREAM="5.3.2"
+
+# profile 内部结构（qBittorrent 用 --profile=<数据目录> 时是 <数据目录>/qBittorrent/...）
+PROFILE_SUBDIR="qBittorrent"
+CONF_REL="qBittorrent/config/qBittorrent.conf"
+MCP_CONF_REL="qBittorrent/config/mcp.conf"
+BTBACKUP_REL="qBittorrent/data/BT_backup"
+LOCKFILE_REL="qBittorrent/config/lockfile"
+
+# ---------------------------------------------------------------------------
+# 0. 运行记录
+#
+# 迁移出问题时，用户/支持人员第一件事就是问「到底跑没跑、跑到哪一步」。
+#
+# 落盘位置优先 @appshare/<旧包名>/.migrate.log（MIGRATE_LOG 在主流程算出
+# OLD_SHARE_DIR 之后切换过去），数据目录只作为兜底 —— 因为数据目录会随
+# 「卸载 + 删除数据」一起消失，而「迁移为什么没跑/被跳过」恰恰最需要在那之后
+# 还能查到。真机事故：脏数据目录 + 迁移记录挡路导致重装后任务列表为空，
+# 而 .migrate.log 已被卸载删掉，只能靠 /var/log/apps/*.log 反推。
+# ---------------------------------------------------------------------------
+_log_file() {
+    if [ -n "${MIGRATE_LOG:-}" ]; then
+        printf '%s' "$MIGRATE_LOG"
+        return 0
+    fi
+    if [ -n "${NEW_DATA_DIR:-}" ] && [ -d "${NEW_DATA_DIR:-}" ]; then
+        printf '%s' "${NEW_DATA_DIR}/.migrate.log"
+        return 0
+    fi
+    printf ''
+}
+
+# 追加一行；超过 512KB 轮转一份 .1，避免反复启动时无限增长
+_log_append() {
+    local f size
+    f="$(_log_file)"
+    [ -n "$f" ] || return 0
+    size=$(stat -c '%s' "$f" 2>/dev/null || echo 0)
+    if [ "${size:-0}" -gt 524288 ]; then
+        mv -f "$f" "${f}.1" 2>/dev/null || true
+    fi
+    printf '%s\n' "$1" >> "$f" 2>/dev/null || true
+}
+
+log() {
+    echo "[迁移] $*"
+    # 同时落盘：真机上没有 SSH 时，stdout 会随安装/启动日志一起丢掉，
+    # 事后只剩 trace() 那几行标记，根本看不出是哪一步出的问题（多次排查卡在这里）。
+    _log_append "$(date '+%Y-%m-%d %H:%M:%S') [LOG] $*"
+}
+
+trace() {
+    local level="$1"
+    shift
+    [ -n "$(_log_file)" ] || return 0
+    _log_append "$(date '+%Y-%m-%d %H:%M:%S') [${level}] $*"
+}
+
+# ---------------------------------------------------------------------------
+# 1. 退役守卫
+# 比较「上游版本三段」，忽略 -N 修订号。返回非 0 表示已越过截止版本，应退役。
+# ---------------------------------------------------------------------------
+check_retire() {
+    local ver="${TRIM_APPVER:-}"
+    [ -z "$ver" ] && return 0            # 无版本信息时不拦，避免误伤
+
+    # 去掉 -N 修订号，只保留 x.y.z（兼容 x.y.z.w 这类历史写法，取前三段）
+    local upstream
+    upstream="$(echo "$ver" | sed -E 's/-.*$//' | sed -E 's/^([0-9]+\.[0-9]+\.[0-9]+).*/\1/')"
+    case "$upstream" in
+        [0-9]*.[0-9]*.[0-9]*) ;;
+        *) return 0 ;;                   # 解析不出就不拦
+    esac
+
+    local u1 u2 u3 l1 l2 l3
+    u1="${upstream%%.*}"
+    local u_rest="${upstream#*.}"
+    u2="${u_rest%%.*}"
+    u3="${u_rest#*.}"
+    l1="${MIGRATE_UNTIL_UPSTREAM%%.*}"
+    local l_rest="${MIGRATE_UNTIL_UPSTREAM#*.}"
+    l2="${l_rest%%.*}"
+    l3="${l_rest#*.}"
+
+    # 逐段数值比较（不是字符串比较：5.3.10 > 5.3.9）
+    if [ "$u1" -gt "$l1" ]; then
+        :
+    elif [ "$u1" -lt "$l1" ]; then
+        return 0
+    elif [ "$u2" -gt "$l2" ]; then
+        :
+    elif [ "$u2" -lt "$l2" ]; then
+        return 0
+    elif [ "$u3" -gt "$l3" ]; then
+        :
+    else
+        return 0                         # 等于或更早：仍在服务范围内
+    fi
+
+    log "当前应用版本 ${ver}（上游 ${upstream}）已越过迁移截止版本 ${MIGRATE_UNTIL_UPSTREAM}"
+    log "即上游已发布 5.3.1 之后的第二个版本（第一个是 5.3.2，第二个是 5.3.3）"
+    log "按约定应退役迁移功能：删除 cmd/migrate_from_qbittorrent，并移除 install_init / install_callback / upgrade_init 中的调用"
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# 2. 定位目录
+# ---------------------------------------------------------------------------
+resolve_new_data_dir() {
+    NEW_DATA_DIR="${TRIM_PKGVAR:-}"
+
+    # TRIM_PKGVAR 缺省时按 /var/apps/<appname>/var 推算（该目录可能是指向
+    # /vol{n}/@appdata/<appname> 的软链，两种形态都处理）
+    local script_path app_root candidate
+    if [ -z "$NEW_DATA_DIR" ]; then
+        script_path="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+        app_root="$(dirname "$script_path")"
+        for candidate in "${app_root}/var" "${TRIM_APPDEST:-}/var"; do
+            [ -n "$candidate" ] || continue
+            if [ -e "$candidate" ]; then
+                NEW_DATA_DIR="$(readlink -f "$candidate" 2>/dev/null || echo "$candidate")"
+                break
+            fi
+        done
+    fi
+
+    if [ -z "$NEW_DATA_DIR" ]; then
+        log "无法确定新应用数据目录（TRIM_PKGVAR 未设置），跳过迁移"
+        return 1
+    fi
+    # 统一成绝对路径，后续比较与日志都用它
+    NEW_DATA_DIR="$(readlink -f "$NEW_DATA_DIR" 2>/dev/null || echo "$NEW_DATA_DIR")"
+    return 0
+}
+
+# 旧数据目录：与新目录同一个卷下的 @appdata/<旧包名>。
+# 不硬编码 /vol1 —— 应用可能装在任何存储空间，多卷系统很常见。
+find_old_data_dir() {
+    local new_dir="$1"
+
+    # 情况 A：新目录的父目录就是 @appdata（最高频路径）
+    local parent
+    parent="$(dirname "$new_dir")"
+    if [ "${parent##*/}" = "@appdata" ] && [ -d "${parent}/${OLD_APPNAME}" ]; then
+        echo "${parent}/${OLD_APPNAME}"
+        return 0
+    fi
+
+    # 情况 B：沿新目录逐级向上找 @appdata（兼容 new_dir 形如 .../@appdata/X/xxx）
+    local dir="$new_dir"
+    local i=0
+    while [ $i -lt 4 ]; do
+        dir="$(dirname "$dir")"
+        [ "$dir" = "/" ] && break
+        if [ "${dir##*/}" = "@appdata" ] && [ -d "${dir}/${OLD_APPNAME}" ]; then
+            echo "${dir}/${OLD_APPNAME}"
+            return 0
+        fi
+        i=$((i + 1))
+    done
+
+    # 情况 C：兜底扫描 /vol*/@appdata/<旧包名>，优先与新目录同卷的
+    local vol_prefix=""
+    case "$new_dir" in
+        /vol[0-9]*/*) vol_prefix="$(echo "$new_dir" | sed -n 's#^\(/vol[0-9]*/\).*#\1#p')" ;;
+    esac
+    if [ -n "$vol_prefix" ] && [ -d "${vol_prefix}@appdata/${OLD_APPNAME}" ]; then
+        echo "${vol_prefix}@appdata/${OLD_APPNAME}"
+        return 0
+    fi
+    local d
+    for d in /vol*/@appdata/${OLD_APPNAME}; do
+        if [ -d "$d" ]; then
+            echo "$d"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# ---------------------------------------------------------------------------
+# 3. 判定辅助
+# ---------------------------------------------------------------------------
+count_entries() {
+    ls -A "$1" 2>/dev/null | wc -l | tr -d ' '
+}
+
+count_files() {
+    find "$1" -type f 2>/dev/null | wc -l | tr -d ' '
+}
+
+# probe_source <dir>：把「读不到」和「真的为空」区分开。
+#
+# 这是本脚本最关键的一处判定。fnOS 的 appname 拆分后两个应用**以不同 uid 运行**
+# （实测：旧包 qbittorrent = uid 989，新包 qBittorrent-VueTorrent = uid 979，
+# 而 @appdata/<包名> 是 posix ACL、other=0、只授权给旧包自己的 uid）。所以安装钩子
+# 以新应用身份运行时，对旧目录 `ls -A` 是**直接失败**的。
+#
+# 如果像早期版本那样「ls 失败 → 输出为空 → 判定旧目录为空/不是本应用数据」，
+# 就会一路静默 exit 0：用户装完看到空任务列表，日志里连一句警告都没有
+# （真机实测 .migrate.log 只有 START + SKIP no-legacy-source 两行，216 字节）。
+#
+# 返回：0 = 可读（结果可信）；1 = 不可读（权限不足，必须显式告警并走救援路径）
+probe_source() {
+    local dir="$1"
+    [ -d "$dir" ] || return 0            # 不存在不算「不可读」，由调用方按缺失处理
+    if [ ! -r "$dir" ] || [ ! -x "$dir" ]; then
+        return 1
+    fi
+    # 目录本身可读还不够：profile 子目录常被 qBittorrent 收紧到 000/d---------
+    if [ -d "${dir}/${PROFILE_SUBDIR}" ]; then
+        [ -r "${dir}/${PROFILE_SUBDIR}" ] && [ -x "${dir}/${PROFILE_SUBDIR}" ] || return 1
+        if [ -d "${dir}/${BTBACKUP_REL}" ]; then
+            [ -r "${dir}/${BTBACKUP_REL}" ] && [ -x "${dir}/${BTBACKUP_REL}" ] || return 1
+        fi
+    fi
+    # 真正做一次列举：ACL 里 other=0 且没有对应 named user 时，-r 也可能骗人
+    ls -A "$dir" >/dev/null 2>&1 || return 1
+    return 0
+}
+
+# 「空壳 profile」：安装流程（install_callback）刚生成的默认配置。
+#
+# 判定标准只有一条硬信号：**BT_backup 里有没有种子**。
+#   为什么不用「配置文件存在与否」：install_callback 一定会写一份 qBittorrent.conf
+#   （含随机内部凭证、默认保存路径），它长得跟真实配置一模一样；按文件存在与否判定，
+#   会把「刚装好还没加任务的空壳」误判成「已经在用的应用」从而永久跳过迁移。
+#   BT_backup 里有没有 *.torrent 才是真实使用痕迹：
+#     全新安装从未加过任务 -> 空 -> 可以安全迁移
+#     用户已经在新包里下过东西 -> 有文件 -> 必须跳过，绝不覆盖
+is_shell_profile() {
+    local dir="$1"
+    local bt="${dir}/${BTBACKUP_REL}"
+    if [ -d "$bt" ] && [ "$(count_entries "$bt")" -gt 0 ]; then
+        return 1
+    fi
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# 4. 停旧进程
+# 旧应用若仍在运行，qBittorrent 会持续写 BT_backup / qBittorrent.conf，
+# 复制出来的可能是撕裂状态；而且两个包共用 8080，旧进程不停新进程也起不来。
+# 只停旧包自己的进程，不动新应用。
+# ---------------------------------------------------------------------------
+stop_old_app() {
+    local old_root="/var/apps/${OLD_APPNAME}"
+    if [ -x "${old_root}/cmd/main" ]; then
+        log "停止旧应用服务（${old_root}/cmd/main stop）..."
+        "${old_root}/cmd/main" stop >/dev/null 2>&1 || true
+    fi
+
+    # 兜底：按 --profile 指向旧目录匹配残留的 nox 进程（原始路径与解析后的路径都试）。
+    # 不用 `--profile=?` + 尾部分组的写法：路径里可能出现正则元字符（. + 括号），
+    # 拼进 ERE 会直接报错；pgrep -f 本身就是子串匹配，按前缀足够。
+    local old_real pat pid i
+    old_real="$(readlink -f "$OLD_DATA_DIR" 2>/dev/null || echo "$OLD_DATA_DIR")"
+    for pat in "$OLD_DATA_DIR" "$old_real"; do
+        [ -n "$pat" ] || continue
+        pid="$(pgrep -f "qbittorrent-nox.*--profile=${pat}" 2>/dev/null | head -1)"
+        [ -n "$pid" ] || continue
+        log "结束残留的旧 qBittorrent 进程（PID ${pid}）..."
+        kill "$pid" 2>/dev/null || true
+        i=0
+        while [ $i -lt 20 ]; do
+            ps -p "$pid" >/dev/null 2>&1 || break
+            sleep 0.5
+            i=$((i + 1))
+        done
+        ps -p "$pid" >/dev/null 2>&1 && kill -9 "$pid" 2>/dev/null || true
+    done
+    return 0
+}
+
+# ---------------------------------------------------------------------------
+# 5. 旧 profile 的读取权限
+#
+# qBittorrent 启动后会把 profile 下的目录收紧（实测有 d--------- 的 config 目录），
+# 迁移脚本若不是以 root 运行，cp 连目录都进不去。这里按升级备份脚本的同一套做法：
+# 先逐层记录原始 mode，再临时放开读/执行，复制完成后**原样还原**，
+# 不改变用户原有权限设置（旧包可能还在用这些目录）。
+# ---------------------------------------------------------------------------
+PERM_LIST=""
+
+qbt_dump_perms() {
+    local d="$1"
+    [ -d "$d" ] || return 0
+    local m
+    m=$(stat -c '%a' "$d" 2>/dev/null) || return 0
+    printf '%s %s\n' "$m" "$d" >> "$PERM_LIST" 2>/dev/null || true
+    # 放开当前层，才能继续往里走
+    chmod u+rX "$d" 2>/dev/null || true
+    local sub
+    for sub in "$d"/*/; do
+        [ -d "$sub" ] || continue
+        qbt_dump_perms "${sub%/}"
+    done
+}
+
+open_old_perms() {
+    local root="$1"
+    PERM_LIST="$(mktemp 2>/dev/null || echo "/tmp/qbt_migrate_perm.$$")"
+    : > "$PERM_LIST" 2>/dev/null || true
+    # 顺序关键：必须先记录再 chmod，否则记到的是被改过的值
+    qbt_dump_perms "$root" 2>/dev/null || true
+    find "$root" -type f -exec chmod u+r {} \; 2>/dev/null || true
+}
+
+restore_old_perms() {
+    [ -n "$PERM_LIST" ] && [ -s "$PERM_LIST" ] || { rm -f "$PERM_LIST" 2>/dev/null; return 0; }
+    local mode path
+    while IFS=' ' read -r mode path; do
+        [ -n "$mode" ] || continue
+        [ -e "$path" ] && chmod "$mode" "$path" 2>/dev/null || true
+    done < "$PERM_LIST"
+    rm -f "$PERM_LIST" 2>/dev/null || true
+}
+
+# 新数据目录所在的卷前缀（形如 /vol1/），反推不出来时返回空。
+#
+# @appdata 与 @appshare 始终在同一个卷的同一层（/vol{n}/@appdata 与 /vol{n}/@appshare），
+# 所以这两个目录都能从新数据目录反推出来。但真机上 TRIM_PKGVAR 有可能不是
+# /vol{n}/@appdata/<appname> 这个形态（例如已被解析成别的路径），所以要有多级兜底，
+# 否则 vol_prefix 为空 → 找不到投放区 → 迁移永远失败且看不出原因。
+vol_prefix_of() {
+    local p="$1" vp=""
+
+    case "$p" in
+        *@appdata/*) vp="${p%%@appdata/*}" ;;
+        *@appshare/*) vp="${p%%@appshare/*}" ;;
+    esac
+    if [ -n "$vp" ]; then
+        printf '%s' "$vp"
+        return 0
+    fi
+
+    # 兜底 1：路径本身就是 /vol{n}/... 形态（取第一段卷）
+    case "$p" in
+        /vol[0-9]*/*) printf '%s' "$(printf '%s' "$p" | sed -n 's#^\(/vol[0-9]*/\).*#\1#p')"; return 0 ;;
+    esac
+
+    # 兜底 2：从 /var/apps/<appname>/var 这个已知软链反查（它通常指向 @appdata）
+    if [ -e "/var/apps/${APP_NAME}/var" ]; then
+        local real
+        real="$(readlink -f "/var/apps/${APP_NAME}/var" 2>/dev/null || echo "")"
+        case "$real" in
+            *@appdata/*) printf '%s' "${real%%@appdata/*}"; return 0 ;;
+            /vol[0-9]*/*) printf '%s' "$(printf '%s' "$real" | sed -n 's#^\(/vol[0-9]*/\).*#\1#p')"; return 0 ;;
+        esac
+    fi
+
+    # 兜底 3：扫 /vol*/@appdata/<本应用> 定位卷（本应用数据目录一定存在）
+    local d
+    for d in /vol*/@appdata/"${APP_NAME}"; do
+        [ -d "$d" ] || continue
+        printf '%s' "$(printf '%s' "$d" | sed -n 's#^\(/vol[0-9]*/\).*#\1#p')"
+        return 0
+    done
+    printf '%s' ""
+    return 0
+}
+
+# 旧包共享目录：@appshare/<旧包名> 在卸载旧包后仍被 fnOS 保留，
+# 是唯一能跨「卸载-重装」存活的位置，迁移记录与运行日志都放在这里（见主流程）。
+find_old_share_dir() {
+    local new_dir="$1"
+    local vol_prefix="" cand
+
+    vol_prefix="$(vol_prefix_of "$new_dir")"
+    if [ -n "$vol_prefix" ]; then
+        cand="${vol_prefix}@appshare/${OLD_APPNAME}"
+        if [ -d "$cand" ]; then
+            echo "$cand"
+            return 0
+        fi
+    fi
+    for cand in /vol*/@appshare/${OLD_APPNAME}; do
+        if [ -d "$cand" ]; then
+            echo "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 旧包的共享备份目录（@appshare/<旧包名>/.data_backup）：升级流程留下的完整快照。
+#
+# 用户先在应用中心卸载旧包、再装新包时，fnOS 会删掉 @appdata/<旧包名>，
+# 只剩这份备份 —— 它是这种情况下的最后一道数据救援入口（也是第二个迁移源）。
+find_old_backup_dir() {
+    local new_dir="$1"
+    local vol_prefix="" cand
+
+    vol_prefix="$(vol_prefix_of "$new_dir")"
+    if [ -n "$vol_prefix" ]; then
+        cand="${vol_prefix}@appshare/${OLD_APPNAME}/.data_backup"
+        if [ -d "${cand}/${PROFILE_SUBDIR}" ]; then
+            echo "$cand"
+            return 0
+        fi
+    fi
+    for cand in /vol*/@appshare/${OLD_APPNAME}/.data_backup; do
+        if [ -d "${cand}/${PROFILE_SUBDIR}" ]; then
+            echo "$cand"
+            return 0
+        fi
+    done
+    return 1
+}
+
+# 用户手工投放的快照目录：@appshare/<旧包名>/ 下任意一个「含 profile 子目录」的目录。
+#
+# 这是**不需要 root、也不需要终端**的救援通道，也是唯一长期有效的一条：
+#   - @appdata/<旧包名> 只授权给旧包自己的 uid，新包进程读不到（实测：posix ACL
+#     other=0，named user 只有旧包的 981/989，没有新包的 979）；
+#   - 但 @appshare/<旧包名> 是 trimacl，且因为 config/resource 里 data-share 声明了
+#     qbittorrent 共享目录，fnOS 会把**新应用用户**一并授权进去（实测 ACL 里有 979）；
+#   - 用户在 fnOS 文件管理器里把旧 profile 复制到这个共享目录（点几下鼠标即可），
+#     本脚本就能读到并完成迁移。
+#
+# ⚠️ 投放位置**不能**用 .data_backup：那是本应用升级流程自己的备份目录，
+#    cmd/upgrade_init 每次升级都会先 `rm -rf` 它再重建（见该脚本 [2/3] 段）。
+#    把用户投放的数据放进去，升级一次就被清空 —— 真机上正是这样丢的。
+#    所以首选位置换成不会被升级流程碰的 .legacy-import（以及 manual-backup）。
+find_user_dropped_snapshot() {
+    local new_dir="$1"
+    local vol_prefix="" share cand found=""
+
+    # 候选共享目录：先按卷前缀拼，再无条件扫所有 /vol*/@appshare/<旧包名>。
+    # 后者是**兜底但优先实际检查**的一条：真机上 vol_prefix 万一推导不出来，
+    # 只靠拼路径会直接判定「没有投放区」，而实际数据就在那里。
+    local shares=""
+    vol_prefix="$(vol_prefix_of "$new_dir")"
+    if [ -n "$vol_prefix" ]; then
+        shares="${vol_prefix}@appshare/${OLD_APPNAME}"
+    fi
+    for cand in /vol*/@appshare/"${OLD_APPNAME}"; do
+        [ -d "$cand" ] || continue
+        case " ${shares} " in
+            *" ${cand} "*) ;;
+            *) shares="${shares:+${shares} }${cand}" ;;
+        esac
+    done
+    [ -n "$shares" ] || return 1
+
+    # 顺序即优先级：先找升级流程不会清空的位置，最后才退回 .data_backup（历史投放位置，
+    # 仅作兼容 —— 它可能已被升级清空，但没清空时仍然可用）。
+    for share in $shares; do
+        [ -d "$share" ] || continue
+        for cand in \
+            "${share}/.legacy-import" \
+            "${share}/manual-backup" \
+            "${share}/.migrate-previous" \
+            "${share}/.data_backup" \
+            "${share}"
+        do
+            if [ -d "${cand}/${PROFILE_SUBDIR}" ]; then
+                found="$cand"
+                break 2
+            fi
+        done
+    done
+
+    [ -n "$found" ] || return 1
+    echo "$found"
+    return 0
+}
+
+# 复制旧 profile 到临时目录（两次尝试：原样 -> 放开读权限）
+#
+# ⚠️ 绝对不能用 `cp -a`：它会把源目录的 ACL 一起搬过来，而 fnOS 的 @appshare 目录
+# ACL 是 `user::---`（属主自己无权限，只靠 named user 授权）。复制到新应用后
+# **属主变成了新应用，但 user::--- 还在** → 新应用连自己刚复制出来的目录都进不去：
+#   目标: d---rw----+  →  ls: Permission denied
+# 后续 count_entries 全部返回 0，verify 判 0/5 失败，用户看到的就是「迁移失败、没数据」。
+# 真机上实测复现过。
+#
+# 改用 `cp -r`（不保留 ACL/属性）+ 复制后用 chmod 显式给属主 rwx。
+# 时间戳不重要（qBittorrent 不依赖），权限正确才重要。
+copy_old_tree() {
+    local src="$1" dst="$2"
+
+    rm -rf "$dst" 2>/dev/null || true
+    if ! mkdir -p "$dst" 2>/dev/null; then
+        log "错误：无法创建临时目录 ${dst}（权限不足）"
+        return 1
+    fi
+
+    # 记录源侧关键条目数，用于事后判断「到底复制进来没有」。
+    # 真机上出现过「cp 返回 0 但 BT_backup 是空的」，只靠返回码会漏判。
+    local src_bt=0
+    [ -d "${src}/${BTBACKUP_REL}" ] && src_bt=$(count_entries "${src}/${BTBACKUP_REL}")
+    log "复制源：${src}（BT_backup ${src_bt} 项）"
+
+    local cp_rc=0
+    cp -r "${src}/." "$dst"/ 2>/dev/null || cp_rc=1
+    # 复制后立刻把属主权限补回来（cp -r 保留的是源的模式位，源里可能是 000/d---）
+    find "$dst" -type d -exec chmod u+rwx {} \; 2>/dev/null || true
+    find "$dst" -type f -exec chmod u+rw {} \; 2>/dev/null || true
+
+    local dst_bt=0
+    [ -d "${dst}/${BTBACKUP_REL}" ] && dst_bt=$(count_entries "${dst}/${BTBACKUP_REL}")
+    if [ "$cp_rc" -eq 0 ] && { [ "$src_bt" -eq 0 ] || [ "$dst_bt" -ge "$src_bt" ]; }; then
+        log "复制完成：BT_backup ${dst_bt}/${src_bt} 项"
+        return 0
+    fi
+
+    log "原样复制不完整（cp_rc=${cp_rc}, BT_backup ${dst_bt}/${src_bt}），临时放开读权限后重试..."
+    open_old_perms "$src"
+    cp_rc=0
+    cp -r "${src}/." "$dst"/ 2>/dev/null || cp_rc=1
+    restore_old_perms "$src"
+    find "$dst" -type d -exec chmod u+rwx {} \; 2>/dev/null || true
+    find "$dst" -type f -exec chmod u+rw {} \; 2>/dev/null || true
+
+    dst_bt=0
+    [ -d "${dst}/${BTBACKUP_REL}" ] && dst_bt=$(count_entries "${dst}/${BTBACKUP_REL}")
+    if [ "$cp_rc" -ne 0 ] || { [ "$src_bt" -gt 0 ] && [ "$dst_bt" -lt "$src_bt" ]; }; then
+        log "错误：复制数据失败（cp_rc=${cp_rc}, BT_backup ${dst_bt}/${src_bt}），已放弃本次迁移（旧数据原样保留）"
+        return 1
+    fi
+    log "复制完成：BT_backup ${dst_bt}/${src_bt} 项"
+    return 0
+}
+
+# 复制完整性自检：核心配置不能丢，BT_backup 条目数不能少
+verify_stage() {
+    local old="$1" stage="$2" bad=0
+
+    if [ -f "${old}/${CONF_REL}" ] && [ ! -f "${stage}/${CONF_REL}" ]; then
+        log "错误：qBittorrent.conf 复制失败，已放弃本次迁移"
+        return 1
+    fi
+    if [ -f "${old}/${MCP_CONF_REL}" ] && [ ! -f "${stage}/${MCP_CONF_REL}" ]; then
+        log "警告：mcp.conf 复制失败（MCP 设置会回到默认值），继续迁移"
+    fi
+
+    if [ -d "${old}/${BTBACKUP_REL}" ]; then
+        local old_n new_n
+        old_n=$(count_entries "${old}/${BTBACKUP_REL}")
+        new_n=$(count_entries "${stage}/${BTBACKUP_REL}")
+        if [ "${new_n:-0}" -lt "${old_n:-0}" ]; then
+            log "错误：BT_backup 复制不完整（旧 ${old_n} 项，新 ${new_n} 项），已放弃本次迁移"
+            return 1
+        fi
+        log "已复制 BT_backup: ${new_n} 项"
+    fi
+
+    # 全量文件数只做提示：老目录若仍有 000 权限目录，非 root 下统计会偏小
+    local old_f new_f
+    old_f=$(count_files "$old")
+    new_f=$(count_files "$stage")
+    if [ "${new_f:-0}" -lt "${old_f:-0}" ]; then
+        log "警告：全量文件数比旧目录少（旧 ${old_f}，新 ${new_f}），若有遗漏可稍后用 --force 重跑"
+    fi
+    return "$bad"
+}
+
+# ---------------------------------------------------------------------------
+# 主流程
+# ---------------------------------------------------------------------------
+NEW_DATA_DIR=""
+if ! check_retire; then
+    exit 0
+fi
+
+if ! resolve_new_data_dir; then
+    exit 0
+fi
+
+# --- 路径防呆 -------------------------------------------------------------
+# 本脚本会对 $NEW_DATA_DIR 做 chown -R / chmod / rm -rf（只删自己的 .migrating 临时目录），
+# 还会递归 chmod 旧目录。TRIM_PKGVAR 一旦异常（空、"/"、或解析成一级目录），
+# chown -R / 会毁掉整台设备 —— cmd/uninstall_init 里也有同一套守卫，口径保持一致。
+path_is_sane() {
+    local p="$1" parent base
+    case "$p" in
+        ""|"."|"..") return 1 ;;
+        /*|[A-Za-z]:*) ;;                    # 绝对路径；后者只出现在 Windows 调试环境
+        *) return 1 ;;
+    esac
+    case "${p%/}" in
+        ""|"/"|"//"|[A-Za-z]:|[A-Za-z]:/|[A-Za-z]:\\) return 1 ;;   # 根本身
+    esac
+    parent="$(dirname "${p%/}")"
+    base="$(basename "${p%/}")"
+    case "$parent" in
+        ""|"/"|"//"|[A-Za-z]:|[A-Za-z]:/|[A-Za-z]:\\) return 1 ;;   # 一级目录：/data、C:\ 这类
+    esac
+    case "$base" in
+        ""|"."|".."|"@appdata"|"@appshare"|"var") return 1 ;;
+    esac
+    return 0
+}
+
+if ! path_is_sane "$NEW_DATA_DIR"; then
+    log "错误：新数据目录不合法（${NEW_DATA_DIR}），拒绝迁移以免误伤其他目录"
+    exit 1
+fi
+
+OLD_DATA_DIR="$(find_old_data_dir "$NEW_DATA_DIR")" || \
+    OLD_DATA_DIR="$(dirname "$NEW_DATA_DIR")/${OLD_APPNAME}"
+
+# 旧目录只读（极端情况会临时放开读权限），同样必须先过合法性检查
+if ! path_is_sane "$OLD_DATA_DIR"; then
+    log "错误：旧数据目录不合法（${OLD_DATA_DIR}），拒绝迁移"
+    exit 1
+fi
+
+FORCE=0
+[ "${1:-}" = "--force" ] && FORCE=1
+
+log "新数据目录: ${NEW_DATA_DIR}"
+log "旧数据目录（候选）: ${OLD_DATA_DIR}"
+trace START "new=${NEW_DATA_DIR} old=${OLD_DATA_DIR} appdest=${TRIM_APPDEST:-} appver=${TRIM_APPVER:-} force=${FORCE}"
+
+# 旧包共享目录：既用于给用户的「手工投放」指路（见 pick_source 失败分支），
+# 也是迁移记录与一次性标记的落点，所以必须在使用前算好。
+OLD_SHARE_DIR="$(find_old_share_dir "$NEW_DATA_DIR")" || OLD_SHARE_DIR=""
+
+# 运行记录切到共享目录：@appshare/<旧包名> 不随卸载消失，卸载后仍能追查
+# 「上次迁移到底做了什么」。切之前已经写进数据目录的那几行一并搬过去，保持连续。
+if [ -n "$OLD_SHARE_DIR" ] && [ -d "$OLD_SHARE_DIR" ] && [ -w "$OLD_SHARE_DIR" ]; then
+    _legacy_log="${NEW_DATA_DIR}/.migrate.log"
+    MIGRATE_LOG="${OLD_SHARE_DIR}/.migrate.log"
+    if [ -f "$_legacy_log" ]; then
+        cat "$_legacy_log" >> "$MIGRATE_LOG" 2>/dev/null || true
+        rm -f "$_legacy_log" 2>/dev/null || true
+    fi
+    unset _legacy_log
+    trace INFO "migrate-log=${MIGRATE_LOG}"
+fi
+
+# --- 选择迁移源 -----------------------------------------------------------
+# 第一优先：旧包的活动数据目录（@appdata/<旧包名>）。
+# 第二优先：用户手工投放到 @appshare/<旧包名> 的快照（免 root 通道，见下）。
+# 两者都不可用就是全新安装，直接跳过（不创建任何新目录）。
+#
+# 注意：这里用全局变量回传结果，不用 `$(...)`。函数里要打日志，而命令替换会把
+# stdout 一起吞进变量 —— 之前正是这样让变量里混进日志文本、迁移整条链路失效。
+MIGRATE_SOURCE=""
+# 旧目录「存在但读不到」：这是跨应用 uid 隔离的典型症状。
+# 注意：读不到**不等于没有可用数据** —— 用户可能已经把快照投放到 @appshare，
+# 那条路是读得到的。所以这里只记标记，仍然继续去找投放区；两者都没有才算失败。
+MIGRATE_UNREADABLE=0
+pick_source() {
+    local src="$1"
+    local live_ok=0
+
+    if [ -d "$src" ]; then
+        if probe_source "$src"; then
+            if [ "$(count_entries "$src")" -eq 0 ]; then
+                log "旧数据目录为空（${src}），尝试用户投放的快照"
+            elif [ ! -d "${src}/${PROFILE_SUBDIR}" ]; then
+                log "旧目录里没有 ${PROFILE_SUBDIR}/ 子目录（判定不是本应用数据），尝试用户投放的快照"
+            else
+                MIGRATE_SOURCE="$src"
+                return 0
+            fi
+        else
+            log "提示：检测到旧数据目录 ${src}，但当前应用用户读不到它"
+            log "      原因：fnOS 把新旧包当成两个应用、以不同 uid 运行，@appdata 只授权给旧应用用户"
+            log "      继续查找用户投放到共享目录的快照..."
+            MIGRATE_UNREADABLE=1
+        fi
+    else
+        log "未发现旧包名（${OLD_APPNAME}）的活动数据目录（${src}），尝试用户投放的快照"
+    fi
+
+    # 关键：**无论上面是「读不到」还是「不存在」，都要继续找投放区**。
+    # 早期版本在读不到时直接 return 1，导致用户按指引把数据投放到 @appshare 后
+    # 仍然判定「无可用源」——投放白做（真机踩过）。
+    MIGRATE_SOURCE="$(find_user_dropped_snapshot "$NEW_DATA_DIR")"
+    # 诊断：把投放区探测结果写进 .migrate.log。真机上出现过「日志只有 START+FAIL、
+    # 看不出为什么没找到投放区」的情况，而 log() 只打 stdout、不进日志文件。
+    trace DIAG "share=${OLD_SHARE_DIR:-?} dropped=${MIGRATE_SOURCE:-<none>} unreadable=${MIGRATE_UNREADABLE}"
+    [ -n "$MIGRATE_SOURCE" ]
+}
+
+# --- 第 0 道门（必须先于「选源」）：新目录已有真实数据就一律不碰 -------------
+#
+# 真机教训：这条判定原来排在「选源」之后，而源不可读时前面直接 exit 1 了，
+# 于是这道保护被整个跳过。后果是——用户已经在新应用里用过（BT_backup 非空），
+# 甚至手工把数据搬进来了，只要旧包还装着（源读不到），每次启动都会重新判定
+# 「源不可读」并让新应用以默认空配置继续跑，用户看到的就是「数据又没了」。
+#
+# 判定只看 BT_backup 里有没有文件：它是唯一可信的「用户真实使用痕迹」。
+# 有 -> 无论源是什么状态，立刻退出，绝不写入。
+if [ "$FORCE" -ne 1 ] && ! is_shell_profile "$NEW_DATA_DIR"; then
+    log "新数据目录已有下载任务（${NEW_DATA_DIR}/${BTBACKUP_REL} 非空），判定已迁移/已在使用"
+    log "无论旧数据源是否可读，本次都不做任何写入，以免覆盖用户现有数据"
+    trace SKIP "already-migrated"
+    exit 0
+fi
+
+if ! pick_source "$OLD_DATA_DIR"; then
+    if [ "$MIGRATE_UNREADABLE" = "1" ]; then
+        # 返回非 0，让安装流程把「数据没迁过来」写进安装日志（早期版本在这里 exit 0，
+        # 等于把丢数据做成静默失败：真机日志只有 START + SKIP 两行，用户毫无线索）。
+        trace FAIL "source-unreadable"
+        log ""
+        log "如何把旧数据接过来（不需要 root、不需要终端）："
+        log "  1) 打开 fnOS「文件管理」，进入共享目录 ${OLD_SHARE_DIR:-@appshare/${OLD_APPNAME}}"
+        log "     （它就是本应用声明过的共享目录，新应用用户已被授权读写）"
+        log "  2) 新建目录 .legacy-import，把旧应用的 profile 目录整个复制进去，即："
+        log "     ${OLD_SHARE_DIR:-@appshare/${OLD_APPNAME}}/.legacy-import/${PROFILE_SUBDIR}/"
+        log "     （必须含 config/ 与 data/BT_backup/；不要放到 .data_backup，那是升级流程会清空的目录）"
+        log "     旧 profile 在文件管理器里的位置（需要先在旧应用里授权访问）："
+        log "     ${OLD_DATA_DIR}/${PROFILE_SUBDIR}"
+        log "  3) 回到应用中心，把 ${APP_NAME} 停止再启动一次 —— 启动钩子会自动完成迁移"
+        log ""
+        log "提示：如果两个包同时装着，旧包会一直占用旧数据目录且以另一个用户运行，"
+        log "      新包永远读不到。确认新应用可用后，请在应用中心卸载旧包 qbittorrent。"
+        log "旧数据未被改动，新应用当前是全新状态，可继续使用。"
+        exit 1
+    fi
+    log "旧包数据目录与共享备份均不可用，按全新安装处理，无需迁移"
+    trace SKIP "no-legacy-source"
+    exit 0
+fi
+OLD_DATA_DIR="$MIGRATE_SOURCE"
+
+# 新旧是同一个目录（appname 曾经回退过）时无需迁移
+OLD_REAL="$(readlink -f "$OLD_DATA_DIR" 2>/dev/null || echo "$OLD_DATA_DIR")"
+NEW_REAL="$(readlink -f "$NEW_DATA_DIR" 2>/dev/null || echo "$NEW_DATA_DIR")"
+if [ "$OLD_REAL" = "$NEW_REAL" ]; then
+    log "新旧数据目录相同，无需迁移"
+    trace SKIP "same-dir"
+    exit 0
+fi
+
+case "$OLD_DATA_DIR" in
+    */.data_backup)
+        SOURCE_TYPE="share-backup"
+        log "迁移源：旧包共享备份 ${OLD_DATA_DIR}（旧包可能已被卸载）"
+        ;;
+    *)
+        SOURCE_TYPE="live"
+        log "迁移源：旧包活动数据目录 ${OLD_DATA_DIR}"
+        ;;
+esac
+
+# 5) 新目录的「空壳」状态已在第 0 道门判定过：能走到这里说明新目录没有真实任务
+# （BT_backup 为空），可以安全迁移。这里只记录一下，不再重复退出，避免两处判定
+# 口径不一致（真机上曾因为顺序问题让保护失效）。
+SHELL_PROFILE=0
+if [ -f "${NEW_DATA_DIR}/${CONF_REL}" ]; then
+    SHELL_PROFILE=1
+    log "新数据目录只有安装流程生成的默认配置（空壳），继续迁移真实数据"
+fi
+
+# 5b) 一次性迁移：旧包共享目录里的 .migrated_to_<新包名> 记录「旧数据搬过一次」。
+#
+# 它必须放在 @appshare（只有它能跨卸载存活），放在 @appdata 里会跟着卸载一起被删。
+# 作用有两个：留档（谁、什么时候、从哪迁到哪）＋ 防止把旧状态反复灌回来。
+#
+# 真机事故（2026-12-12）：20:31:09 迁移成功并落墓碑 → 20:39 用户卸载新包并选择
+# 「删除数据」，已迁入的数据被删掉、墓碑却还留着 → 20:40、20:45 两次重装，迁移
+# 每次都判定「已迁移过」直接 exit 0，应用空着启动，用户看到的就是「数据迁移失败」。
+# 也就是说：**目标目录已经没有数据时，墓碑拦住导入只有反噬，没有任何保护价值**
+# （真正该保护的情形——新目录已有真实任务——第 0 道门已经先退出了）。
+#
+# 现在的口径：
+#   新目录里已有真实下载任务 → 拦住（用户现有数据永远优先，与第 0 道门同口径）
+#   新目录是空的 / 只有空壳   → 不拦，继续导入，并在日志里写明为什么
+TOMBSTONE="${OLD_SHARE_DIR:+${OLD_SHARE_DIR}/}.migrated_to_${APP_NAME}"
+if [ -n "$OLD_SHARE_DIR" ] && [ -f "$TOMBSTONE" ] && [ "$FORCE" -ne 1 ]; then
+    _prev_at="$(sed -n 's/^MIGRATED_AT=//p' "$TOMBSTONE" 2>/dev/null | head -1)"
+    if is_shell_profile "$NEW_DATA_DIR"; then
+        log "提示：发现一次性迁移记录（${TOMBSTONE}，上次迁移 ${_prev_at:-时间未知}）"
+        log "      但新数据目录里没有下载任务（BT_backup 为空），判定上次迁移的数据已被删除"
+        log "      继续导入旧数据，避免重装后只剩一个空任务列表"
+        trace INFO "tombstone-ignored-empty-target prev=${_prev_at:-?}"
+    else
+        log "旧包数据已于 ${_prev_at:-时间未知} 迁移过（${TOMBSTONE}）"
+        log "新数据目录已有下载任务，本次不再重复导入。确需重新导入请加 --force"
+        trace SKIP "already-migrated-once"
+        exit 0
+    fi
+    unset _prev_at
+fi
+
+# --- 复制 ----------------------------------------------------------------
+stop_old_app
+
+# 临时目录必须放在**应用自己可写**的地方。
+#
+# 真机事故：原来用 "${NEW_DATA_DIR}.migrating"（与数据目录同级），而 @appdata 是
+# drwxr-xr-x root:root —— 应用用户无法在 @appdata 下创建任何新目录，于是
+# mkdir 直接失败 → 一路报 copy-failed（错误被 2>/dev/null 吞掉，日志里只看到
+# "copy-failed"，完全看不出是「临时目录建不出来」）。
+# 现在改到数据目录内部（应用对自己目录有写权限），并保留旧的同级路径作为兜底。
+STAGE_DIR="${NEW_DATA_DIR}/.migrating"
+if ! mkdir -p "$STAGE_DIR" 2>/dev/null; then
+    STAGE_DIR="${NEW_DATA_DIR}.migrating"
+    log "数据目录内无法创建临时目录，回退到同级路径 ${STAGE_DIR}"
+fi
+log "临时目录: ${STAGE_DIR}"
+log "开始复制旧数据（旧目录保持原样，不做任何改动）..."
+if ! copy_old_tree "$OLD_DATA_DIR" "$STAGE_DIR"; then
+    rm -rf "$STAGE_DIR" 2>/dev/null || true
+    trace FAIL "copy-failed"
+    exit 1
+fi
+
+# 运行时状态不属于用户数据，一律不带过去：
+#   .locks          —— 升级锁目录，带着残留锁会让新包首次升级误判「另一个升级进程在运行」
+#   config/lockfile —— 实例锁，里面是旧进程的 PID（早已不存在），留着会让 qBittorrent 秒退
+rm -rf "${STAGE_DIR}/.locks" 2>/dev/null || true
+rm -f "${STAGE_DIR}/${LOCKFILE_REL}" 2>/dev/null || true
+
+# ACL 自愈必须在 verify_stage 之前做。
+#
+# 真机实测：cp -a 会把源目录的 ACL 一起搬过来，而旧 profile 的 ACL 是
+#   user::---            <- 属主自己无权限！
+#   user:qBittorrent-vue:rw-
+#   other::---
+# 复制到新应用后属主变成新应用用户，但 `user::---` 还在 —— 于是新应用**读不了
+# 自己刚复制过来的文件**，后续 verify/落位全部失败（真机上表现为「数据文件都在、
+# 任务列表却空的」）。profile_acl.sh 的 qbt_repair_profile_acls 正是修这个的，
+# 但原来它排在 verify 之后，等于永远跑不到。
+SCRIPT_DIR="$(cd "$(dirname "$0")" 2>/dev/null && pwd)"
+# shellcheck source=profile_acl.sh
+[ -f "${SCRIPT_DIR}/profile_acl.sh" ] && . "${SCRIPT_DIR}/profile_acl.sh" 2>/dev/null
+if declare -F qbt_repair_profile_acls > /dev/null 2>&1; then
+    # 这个函数按 <data_dir>/qBittorrent 的结构找文件；stage 里正是这个结构，
+    # 所以直接对 stage 的父级调用即可。
+    qbt_repair_profile_acls "$(dirname "$STAGE_DIR")" 2>/dev/null || true
+fi
+# 兜底：逐项把属主的读/执行位补回来（ACL 修不了时至少经典权限位可用）
+find "$STAGE_DIR" -type d -exec chmod u+rwx {} \; 2>/dev/null || true
+find "$STAGE_DIR" -type f -exec chmod u+rw {} \; 2>/dev/null || true
+
+if ! verify_stage "$OLD_DATA_DIR" "$STAGE_DIR"; then
+    rm -rf "$STAGE_DIR" 2>/dev/null || true
+    trace FAIL "verify-failed"
+    exit 1
+fi
+
+# --- 落位 ----------------------------------------------------------------
+# 新目录此刻应不存在或只有安装生成的空壳；已有零散目录时合并进去，不整体替换，
+# 避免覆盖安装流程已创建的空骨架。
+if ! mkdir -p "$NEW_DATA_DIR" 2>/dev/null; then
+    log "错误：无法创建新数据目录 ${NEW_DATA_DIR}（权限不足）"
+    rm -rf "$STAGE_DIR" 2>/dev/null || true
+    trace FAIL "mkdir-failed"
+    exit 1
+fi
+
+# ⚠️ STAGE_DIR 可能就在 NEW_DATA_DIR 内部（为了绕开 @appdata 不可写）。
+# 此时不能直接整目录复制 —— 会把 stage 自己复制进自己，无限递归直到塞满磁盘。
+# 逐个顶层条目移动即可（同一文件系统内是 rename，又快又不会中途失败）。
+#
+# 注意落位也用 cp -r 而不是 cp -a：见 copy_old_tree 顶部关于 ACL 的说明。
+case "$STAGE_DIR" in
+    "${NEW_DATA_DIR}"/*)
+        log "临时目录在数据目录内，逐项落位（避免自复制）"
+        for _item in "$STAGE_DIR"/* "$STAGE_DIR"/.[!.]*; do
+            [ -e "$_item" ] || continue
+            _name="${_item##*/}"
+            # 已在目标里的同名项先清掉，保证迁移数据覆盖安装生成的空壳
+            rm -rf "${NEW_DATA_DIR:?}/${_name}" 2>/dev/null || true
+            if ! mv "$_item" "$NEW_DATA_DIR/" 2>/dev/null; then
+                # 跨文件系统时 mv 会退化为复制，失败就用 cp -r 兜底
+                cp -r "$_item" "$NEW_DATA_DIR/" 2>/dev/null || {
+                    log "错误：写入 ${_name} 失败（旧数据未做任何改动）"
+                    rm -rf "$STAGE_DIR" 2>/dev/null || true
+                    trace FAIL "install-failed"
+                    exit 1
+                }
+                rm -rf "$_item" 2>/dev/null || true
+            fi
+        done
+        rm -rf "$STAGE_DIR" 2>/dev/null || true
+        ;;
+    *)
+        if ! cp -r "${STAGE_DIR}/." "$NEW_DATA_DIR"/ 2>/dev/null; then
+            log "错误：写入新数据目录失败（旧数据未做任何改动），请检查磁盘空间与权限"
+            rm -rf "$STAGE_DIR" 2>/dev/null || true
+            trace FAIL "install-failed"
+            exit 1
+        fi
+        rm -rf "$STAGE_DIR" 2>/dev/null || true
+        ;;
+esac
+
+# --- 权限 ----------------------------------------------------------------
+# 所有权归本应用运行用户，否则 nox 无法写 BT_backup / qBittorrent.conf。
+# 经典权限位按升级恢复路径的同一口径（数据目录 755，profile 内目录 750 / 文件 640）；
+# 新目录的默认 ACL 与 profile 里的 ACL 由 profile_acl.sh 统一修复（它只补
+# default:user::--- / user::--- 这类「属主自己都读不了」的损坏，不动 fnOS 授权条目）。
+# （SCRIPT_DIR 与 profile_acl.sh 已在前面 verify 之前 source 过，这里不再重复。）
+
+if [ -n "${TRIM_UID:-}" ] && [ -n "${TRIM_GID:-}" ]; then
+    chown -R "${TRIM_UID}:${TRIM_GID}" "$NEW_DATA_DIR" 2>/dev/null || true
+else
+    chown -R package:package "$NEW_DATA_DIR" 2>/dev/null || true
+fi
+chmod 755 "$NEW_DATA_DIR" 2>/dev/null || true
+find "${NEW_DATA_DIR}/${PROFILE_SUBDIR}" -type d -exec chmod 750 {} \; 2>/dev/null || true
+find "${NEW_DATA_DIR}/${PROFILE_SUBDIR}" -type f -exec chmod 640 {} \; 2>/dev/null || true
+
+if declare -F qbt_repair_profile_acls > /dev/null 2>&1; then
+    qbt_repair_profile_acls "$NEW_DATA_DIR" || true
+fi
+if declare -F qbt_clean_profile_lock > /dev/null 2>&1; then
+    qbt_clean_profile_lock "$NEW_DATA_DIR" || true
+fi
+
+# --- 收尾：纠正「重复文件后缀」------------------------------------------------
+#
+# 真机事故：用户用文件管理器把旧配置投放到已有同名文件的位置、选了「保留两者」，
+# 结果生成 qBittorrent_1.conf / categories_1.json 这类文件。迁移原样搬过去后，
+# qBittorrent 只读主文件名（qBittorrent.conf），那份真正的用户配置被彻底忽略 ——
+# 表现是「数据文件都在、任务列表却空的」，且没有任何报错。
+#
+# 处理：若主文件是安装生成的默认配置（明显小于 _1 版本），而 _1 是旧配置，
+# 就用 _1 顶替主文件；否则只提示、不动（避免误删用户手工留的备份）。
+PROFILE_DIR="${NEW_DATA_DIR}/${PROFILE_SUBDIR}"
+fix_duplicate_config() {
+    local base="$1" main="${PROFILE_DIR}/config/$1" dup="${PROFILE_DIR}/config/${1%.*}_1.${1##*.}"
+    [ -f "$dup" ] || return 0
+    if [ ! -f "$main" ]; then
+        # 主文件不存在：直接把 _1 提上来
+        mv "$dup" "$main" 2>/dev/null && \
+            log "已把 ${dup##*/} 恢复为 ${1}（主文件缺失）" && return 0
+        return 1
+    fi
+    # 主文件明显更小 -> 判定它是默认配置，_1 才是用户配置
+    local s_main s_dup
+    s_main=$(stat -c '%s' "$main" 2>/dev/null || echo 0)
+    s_dup=$(stat -c '%s' "$dup" 2>/dev/null || echo 0)
+    if [ "${s_dup:-0}" -gt $(( ${s_main:-0} + 200 )) ]; then
+        if mv "$dup" "$main" 2>/dev/null; then
+            log "已用 ${dup##*/}（${s_dup}B）替换默认配置 ${1}（${s_main}B）"
+            return 0
+        fi
+    fi
+    log "提示：发现重复配置 ${dup##*/}，但无法判断哪份是用户的，已原样保留"
+    return 1
+}
+
+if [ -d "${PROFILE_DIR}/config" ]; then
+    for cfg in qBittorrent.conf categories.json watched_folders.json mcp.conf; do
+        fix_duplicate_config "$cfg" || true
+    done
+fi
+
+# --- 迁移标记 ------------------------------------------------------------
+# 供 install_callback 判断「这份配置来自旧包」并沿用用户原来的下载目录，
+# 也供用户/支持人员排查时辨认数据来源。
+{
+    echo "MIGRATED_FROM=${OLD_DATA_DIR}"
+    echo "MIGRATED_SOURCE_TYPE=${SOURCE_TYPE:-live}"
+    echo "MIGRATED_AT=$(date '+%Y-%m-%d %H:%M:%S')"
+    echo "MIGRATED_TO=${NEW_DATA_DIR}"
+    echo "OLD_DATA_KEPT=1"
+    [ "$SHELL_PROFILE" = "1" ] && echo "REPLACED_SHELL_PROFILE=1"
+} > "${NEW_DATA_DIR}/.migrated_from_qbittorrent" 2>/dev/null || true
+
+trace DONE "migrated from ${OLD_DATA_DIR}"
+
+# 一次性迁移记录（见主流程 5b）：旧包共享目录存在时落一份，供事后追查。
+# 注意它不再无条件阻断重新导入 —— 只有「新目录已有真实任务」时才拦（5b）。
+if [ -n "$OLD_SHARE_DIR" ]; then
+    {
+        echo "MIGRATED_AT=$(date '+%Y-%m-%d %H:%M:%S')"
+        echo "MIGRATED_FROM=${OLD_DATA_DIR}"
+        echo "MIGRATED_TO=${NEW_DATA_DIR}"
+        echo "BT_BACKUP_ENTRIES=$(count_entries "${NEW_DATA_DIR}/${BTBACKUP_REL}")"
+    } > "$TOMBSTONE" 2>/dev/null && {
+        chmod 644 "$TOMBSTONE" 2>/dev/null || true
+        log "已记录迁移标记: ${TOMBSTONE}"
+    } || log "提示：无法写入迁移标记（${TOMBSTONE}），重复安装时可能再次导入旧数据"
+fi
+
+# --- 收尾 ----------------------------------------------------------------
+log "迁移完成：已从 ${OLD_DATA_DIR} 复制到 ${NEW_DATA_DIR}"
+log "旧数据仍保留在原地（不会自动删除）。旧包若还安装在应用中心里，两个包会各自"
+log "使用自己的数据目录，继续用旧包会造成两边数据分叉，建议确认新包正常后卸载旧包。"
+log "下载文件仍在 @appshare/${OLD_APPNAME}（未搬动），新包的默认下载目录指向同一个路径。"
+exit 0

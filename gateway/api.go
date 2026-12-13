@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"net/url"
 	"os"
@@ -28,6 +29,7 @@ var ownedAPIs = map[string]bool{
 	"/api/download-path":   true,
 	"/api/set-save-path":   true,
 	"/api/convert-path":    true,
+	"/api/check-dir":       true,
 	"/api/mcp/config":      true,
 	"/api/mcp/key/rotate":  true,
 	"/api/update/check":    true,
@@ -41,6 +43,7 @@ var ownedAPIs = map[string]bool{
 var bodyConsumingAPIs = map[string]bool{
 	"/api/set-save-path": true,
 	"/api/convert-path":  true,
+	"/api/check-dir":     true,
 	"/api/mcp/config":    true,
 }
 
@@ -115,7 +118,7 @@ type updateStatusResp struct {
 // 入口
 // ---------------------------------------------------------------------------
 
-// handleAPI 只处理 8 个代理自有端点；未命中返回 false，交给 B 转发给 qBittorrent。
+// handleAPI 只处理代理自有端点；未命中返回 false，交给 B 转发给 qBittorrent。
 func (gw *Gateway) handleAPI(w http.ResponseWriter, r *http.Request, rawPath string) bool {
 	if !ownedAPIs[rawPath] {
 		return false
@@ -142,6 +145,8 @@ func (gw *Gateway) handleAPI(w http.ResponseWriter, r *http.Request, rawPath str
 		gw.handleSetSavePath(w, r)
 	case "/api/convert-path":
 		gw.handleConvertPath(w, r)
+	case "/api/check-dir":
+		gw.handleCheckDir(w, r)
 	case "/api/mcp/config":
 		gw.handleMCPConfig(w, r)
 	case "/api/mcp/key/rotate":
@@ -483,6 +488,188 @@ func validReadablePath(p string) bool {
 		}
 	}
 	return true
+}
+
+// ---------------------------------------------------------------------------
+// /api/check-dir
+// ---------------------------------------------------------------------------
+// 选择器选完目录后，前端用它确认「应用进程真的写得进去」。
+//
+// 为什么需要它：fnOS 的选择通道（pick-user-file / pick-shared-file）理论上会顺手
+// 把目录授权给应用用户，但实际不总成立 —— 走 pick-user-file 选了共享空间目录、
+// 老系统方法缺实现、用户在授权页按了取消，都会得到「路径能拿到、但写不进去」。
+// 只看路径字符串判断不出来，所以这里真的写一次：创建 → 写 1 字节 → 关闭 → 删除。
+//
+// 权限等价性：网关进程由 cmd/main 拉起，与 qBittorrent 用同一个 OS 用户，
+// 因此探针结论就是 qBittorrent 的写权限结论。
+// 探针文件用隐藏前缀 + defer 删除，不在用户目录里留垃圾。
+
+const (
+	probeFilePrefix = ".qb-pick-probe-"
+	// 错误分类：前端按类别决定「换目录」还是「去授权」
+	probeErrNoent    = "enoent" // 目录不存在
+	probeErrNotDir   = "notdir" // 存在但不是目录
+	probeErrAccess   = "eacces" // 没有写权限（多半是还没授权给应用用户）
+	probeErrReadOnly = "erofs"  // 只读文件系统
+	probeErrNoSpace  = "enospc" // 空间不足
+	probeErrOther    = "eio"    // 其它（I/O、配额、路径过长…）
+)
+
+type checkDirResp struct {
+	Success     bool   `json:"success"`
+	Path        string `json:"path"`
+	DisplayPath string `json:"displayPath"`
+	OK          bool   `json:"ok"`
+	Errno       string `json:"errno,omitempty"`
+	Message     string `json:"message,omitempty"`
+	HasACL      bool   `json:"hasACL"`
+	// Diag 只在写探针失败时返回：应用里授权过、进程仍写不进去时，
+	// 现场（进程 uid / 属主 / 哪级上级目录进不去 / ACL 原文）比一句
+	// 「没有权限」有用得多。见 fsfacts_linux.go。
+	Diag *checkDirDiag `json:"diag,omitempty"`
+}
+
+// checkDirDiag 是写探针失败时的权限现场。字段按平台采集，非 Linux 只有进程身份。
+type checkDirDiag struct {
+	Euid      int    `json:"euid"`
+	Egid      int    `json:"egid"`
+	Groups    []int  `json:"groups,omitempty"`
+	OwnerUID  int    `json:"ownerUid"`
+	OwnerGID  int    `json:"ownerGid"`
+	Mode      string `json:"mode,omitempty"`
+	CanWrite  bool   `json:"canWrite"`
+	CanExec   bool   `json:"canExec"`
+	BlockedAt string `json:"blockedAt,omitempty"`
+	ACL       string `json:"acl,omitempty"`
+}
+
+func (gw *Gateway) handleCheckDir(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		w.Header().Set("Allow", "POST")
+		writeAPIError(w, http.StatusMethodNotAllowed, "仅支持 POST")
+		return
+	}
+	length, ok := validatedContentLength(w, r, true)
+	if !ok {
+		return
+	}
+	body, err := readCheckedBody(r, length)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "请求体不完整")
+		return
+	}
+	var data struct {
+		Path string `json:"path"`
+	}
+	if err := json.Unmarshal(body, &data); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "请求体不是合法 JSON")
+		return
+	}
+	p := strings.TrimSpace(data.Path)
+	// 这里比 convert-path 更严：会真的在目录里建文件，所以只收绝对路径、
+	// 拒绝控制字符，且不接受任何相对路径（相对路径会按网关 cwd 解析）。
+	if !validReadablePath(p) {
+		writeAPIError(w, http.StatusBadRequest, "路径非法")
+		return
+	}
+	p = filepath.Clean(p)
+
+	resp := checkDirResp{Success: true, Path: p, DisplayPath: p, HasACL: true}
+	// hasACL 只是辅助信息（当前登录用户对该目录的 ACL），真正的判据是下面的写探针。
+	if uid := strings.TrimSpace(r.Header.Get("X-Trim-Userid")); uid != "" {
+		resp.HasACL = gw.trimCheckACL(uid, p)
+	}
+	lang := gw.normalizeLangTag(gw.rawSystemLanguage())
+	if lang == "" {
+		lang = "zh-CN"
+	}
+	if sem, err := gw.trimConvertPath(p, lang); err != nil {
+		logf("转换语义路径失败（降级为原始路径）: %v", err)
+	} else if sem != "" {
+		resp.DisplayPath = sem
+	}
+	resp.OK, resp.Errno, resp.Message = probeDirWritable(p)
+	if !resp.OK {
+		// 只在失败时采现场：正常选择不该多付一次 getfacl 的开销
+		resp.Diag = collectCheckDirDiag(p)
+	}
+	writeJSON(w, http.StatusOK, resp)
+}
+
+// probeDirWritable 真的写一次目录：创建临时文件 → 写 1 字节 → 关闭 → 删除。
+// 返回 (是否可写, 错误分类, 给用户看的原因)。
+func probeDirWritable(dir string) (bool, string, string) {
+	fi, err := os.Stat(dir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return false, probeErrNoent, "目录不存在"
+		}
+		code := classifyProbeErr(err)
+		return false, code, describeProbeErr(code)
+	}
+	if !fi.IsDir() {
+		return false, probeErrNotDir, "不是文件夹"
+	}
+	f, err := os.CreateTemp(dir, probeFilePrefix)
+	if err != nil {
+		code := classifyProbeErr(err)
+		return false, code, describeProbeErr(code)
+	}
+	name := f.Name()
+	// 无论成功失败都要删掉探针文件：在用户的下载目录里留垃圾比不给提示更糟
+	defer func() {
+		_ = f.Close()
+		_ = os.Remove(name)
+	}()
+	if _, err := f.Write([]byte("ok")); err != nil {
+		code := classifyProbeErr(err)
+		return false, code, describeProbeErr(code)
+	}
+	if err := f.Close(); err != nil {
+		code := classifyProbeErr(err)
+		return false, code, describeProbeErr(code)
+	}
+	return true, "", ""
+}
+
+// classifyProbeErr 把底层错误归成稳定的小写代号，前端据此选择提示文案。
+// 只依赖 errors.Is + 错误文本，避免引入平台相关的 errno 常量（Windows 上没有 EROFS）。
+func classifyProbeErr(err error) string {
+	if err == nil {
+		return ""
+	}
+	switch {
+	case errors.Is(err, fs.ErrNotExist):
+		return probeErrNoent
+	case errors.Is(err, fs.ErrPermission):
+		return probeErrAccess
+	}
+	msg := strings.ToLower(err.Error())
+	switch {
+	case strings.Contains(msg, "read-only"):
+		return probeErrReadOnly
+	case strings.Contains(msg, "no space"):
+		return probeErrNoSpace
+	case strings.Contains(msg, "not a directory"):
+		return probeErrNotDir
+	}
+	return probeErrOther
+}
+
+func describeProbeErr(code string) string {
+	switch code {
+	case probeErrNoent:
+		return "目录不存在"
+	case probeErrNotDir:
+		return "不是文件夹"
+	case probeErrAccess:
+		return "没有写入权限"
+	case probeErrReadOnly:
+		return "存储空间是只读的"
+	case probeErrNoSpace:
+		return "存储空间已满"
+	}
+	return "写入失败"
 }
 
 // setQbtSavePath 通过 qBittorrent WebUI API 实时设置默认下载目录。

@@ -214,7 +214,7 @@ func TestInjectScriptRendering(t *testing.T) {
 	for _, want := range []string{
 		"window.QBITTORRENT_APP_ARCH=",
 		"window.QBITTORRENT_APP_VERSION=",
-		`var P="/app/qbittorrent";`,
+		`var P="/app/qBittorrent-VueTorrent";`,
 		"window.fetch=function",
 		"XMLHttpRequest.prototype.open",
 		"window.WebSocket",
@@ -231,7 +231,7 @@ func TestRewriteHTML(t *testing.T) {
 	src := []byte(`<!doctype html><html><head><title>x</title></head>` +
 		`<body><div id="app"></div>` +
 		`<img src="/img/a.png"><a href="/x/y">y</a><form action="/login">` +
-		`<img src="/app/qbittorrent/keep.png"><img src="//cdn.example/x.png">` +
+		`<img src="/app/qBittorrent-VueTorrent/keep.png"><img src="//cdn.example/x.png">` +
 		`</body></html>`)
 	out := string(gw.rewriteHTML(src))
 
@@ -241,20 +241,20 @@ func TestRewriteHTML(t *testing.T) {
 	if !strings.Contains(out, `id="qb-boot"`) {
 		t.Errorf("boot placeholder missing")
 	}
-	if !strings.Contains(out, `<img src="/app/qbittorrent/img/a.png">`) {
+	if !strings.Contains(out, `<img src="/app/qBittorrent-VueTorrent/img/a.png">`) {
 		t.Errorf("src not rewritten")
 	}
-	if !strings.Contains(out, `<a href="/app/qbittorrent/x/y">`) {
+	if !strings.Contains(out, `<a href="/app/qBittorrent-VueTorrent/x/y">`) {
 		t.Errorf("href not rewritten")
 	}
-	if !strings.Contains(out, `<form action="/app/qbittorrent/login">`) {
+	if !strings.Contains(out, `<form action="/app/qBittorrent-VueTorrent/login">`) {
 		t.Errorf("action not rewritten")
 	}
-	if !strings.Contains(out, `<img src="/app/qbittorrent/keep.png">`) {
+	if !strings.Contains(out, `<img src="/app/qBittorrent-VueTorrent/keep.png">`) {
 		t.Errorf("already-prefixed path must be left alone")
 	}
 	// 与 Python 的 (?!/?(?:app|cgi)/) 语义一致：//cdn 会被加前缀
-	if !strings.Contains(out, `<img src="/app/qbittorrent//cdn.example/x.png">`) {
+	if !strings.Contains(out, `<img src="/app/qBittorrent-VueTorrent//cdn.example/x.png">`) {
 		t.Errorf("protocol-relative path handling changed")
 	}
 	// 注入必须在 </head> 之前（浏览器按顺序执行，注入脚本要早于页面自身脚本）
@@ -323,7 +323,7 @@ func TestRewriteHTMLNativeUI(t *testing.T) {
 	if got := strings.Count(out, `window.__qbtToken=`); got != 1 {
 		t.Errorf("token script count = %d", got)
 	}
-	if !strings.Contains(out, `<a href="/app/qbittorrent/foo">`) {
+	if !strings.Contains(out, `<a href="/app/qBittorrent-VueTorrent/foo">`) {
 		t.Errorf("native UI attr not rewritten")
 	}
 	if !strings.Contains(out, "window.QBITTORRENT_APP_ARCH") {
@@ -340,6 +340,27 @@ func TestInjectScriptNewTabFallback(t *testing.T) {
 		if !strings.Contains(script, want) {
 			t.Errorf("inject script missing %q", want)
 		}
+	}
+}
+
+// TestInjectScriptNativeDialogNoNewWindow 锁住原生 WebUI 对话框页的行为：
+// addtorrent.html 等页面是 iframe 文档、也没有 #app，但根节点不是 #desktop，
+// 不能按主界面处理——否则「添加种子 / 添加磁力链接」每次都会多弹一个浏览器窗口。
+func TestInjectScriptNativeDialogNoNewWindow(t *testing.T) {
+	gw := newTestGW(t, "http://127.0.0.1:1", "")
+	script := string(gw.injectScript())
+
+	if !strings.Contains(script, "function _qBIsWebUIMain(){") {
+		t.Fatal("注入脚本缺少主界面判定：对话框 iframe 会被当成主界面")
+	}
+	if strings.Contains(script, `}else{var _w=window.open(window.location.href,"_blank")`) {
+		t.Error("原生对话框页仍会无差别 window.open")
+	}
+	if !strings.Contains(script, `}else if(_qBIsWebUIMain()){var _w=window.open(window.location.href,"_blank")`) {
+		t.Error("脱离 fnOS 窗口只应发生在原生 WebUI 主页面")
+	}
+	if !strings.Contains(script, `p===P+"/index.html"`) {
+		t.Error("主界面判定缺少路径兜底")
 	}
 }
 
@@ -376,18 +397,18 @@ func TestStaticCacheLRU(t *testing.T) {
 func TestServeHTTPRedirectAndPing(t *testing.T) {
 	gw := newTestGW(t, "http://127.0.0.1:1", "")
 
-	w := serve(gw, newReq("GET", "/app/qbittorrent", nil))
+	w := serve(gw, newReq("GET", "/app/qBittorrent-VueTorrent", nil))
 	if w.Code != http.StatusMovedPermanently {
 		t.Fatalf("prefix redirect code = %d", w.Code)
 	}
-	if loc := w.Header().Get("Location"); loc != "/app/qbittorrent/" {
+	if loc := w.Header().Get("Location"); loc != "/app/qBittorrent-VueTorrent/" {
 		t.Fatalf("Location = %q", loc)
 	}
 	if cl := w.Header().Get("Content-Length"); cl != "0" {
 		t.Fatalf("Content-Length = %q", cl)
 	}
 
-	w = serve(gw, newReq("GET", "/app/qbittorrent/backend/ping", nil))
+	w = serve(gw, newReq("GET", "/app/qBittorrent-VueTorrent/backend/ping", nil))
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"pong"`) {
 		t.Fatalf("ping: %d %s", w.Code, w.Body.String())
 	}
@@ -418,8 +439,8 @@ func TestServeHTTPProxiesAndInjects(t *testing.T) {
 	defer upstream.Close()
 	gw := newTestGW(t, upstream.URL, "")
 
-	r := newReq("GET", "/app/qbittorrent/?x=1", nil)
-	r.Header.Set("Referer", "https://nas.example.com/app/qbittorrent/")
+	r := newReq("GET", "/app/qBittorrent-VueTorrent/?x=1", nil)
+	r.Header.Set("Referer", "https://nas.example.com/app/qBittorrent-VueTorrent/")
 	w := serve(gw, r)
 
 	if w.Code != http.StatusOK {
@@ -434,7 +455,7 @@ func TestServeHTTPProxiesAndInjects(t *testing.T) {
 	if gotOrigin.Load() != "http://"+gw.hostPort() {
 		t.Fatalf("upstream Origin = %v", gotOrigin.Load())
 	}
-	if gotReferer.Load() != "http://"+gw.hostPort()+"/app/qbittorrent/" {
+	if gotReferer.Load() != "http://"+gw.hostPort()+"/app/qBittorrent-VueTorrent/" {
 		t.Fatalf("upstream Referer = %v", gotReferer.Load())
 	}
 	if gotAE.Load() != "gzip, deflate" {
@@ -458,7 +479,7 @@ func TestServeHTTPProxiesAndInjects(t *testing.T) {
 		t.Errorf("Set-Cookie must be relayed one by one, got %v", cookies)
 	}
 	body := w.Body.String()
-	if !strings.Contains(body, `<img src="/app/qbittorrent/a.png">`) {
+	if !strings.Contains(body, `<img src="/app/qBittorrent-VueTorrent/a.png">`) {
 		t.Errorf("HTML not rewritten: %s", body)
 	}
 	if !strings.Contains(body, "window.__qbtToken=") {
@@ -479,7 +500,7 @@ func TestServeHTTPStaticCacheHit(t *testing.T) {
 	gw := newTestGW(t, upstream.URL, "")
 
 	for i := 0; i < 3; i++ {
-		w := serve(gw, newReq("GET", "/app/qbittorrent/js/app.js", nil))
+		w := serve(gw, newReq("GET", "/app/qBittorrent-VueTorrent/js/app.js", nil))
 		if w.Code != http.StatusOK || w.Body.String() != "console.log(1)" {
 			t.Fatalf("static fetch %d: %d %q", i, w.Code, w.Body.String())
 		}
@@ -491,7 +512,7 @@ func TestServeHTTPStaticCacheHit(t *testing.T) {
 		t.Fatalf("static asset fetched %d times, want 1 (cache miss only once)", got)
 	}
 
-	w := serve(gw, newReq("GET", "/app/qbittorrent/assets/index-abc12345.js", nil))
+	w := serve(gw, newReq("GET", "/app/qBittorrent-VueTorrent/assets/index-abc12345.js", nil))
 	if cc := w.Header().Get("Cache-Control"); cc != longCacheValue {
 		t.Fatalf("hashed asset Cache-Control = %q, want %q", cc, longCacheValue)
 	}
@@ -505,7 +526,7 @@ func TestServeHTTPHeadDoesNotSendBody(t *testing.T) {
 	defer upstream.Close()
 	gw := newTestGW(t, upstream.URL, "")
 
-	w := serve(gw, newReq("HEAD", "/app/qbittorrent/", nil))
+	w := serve(gw, newReq("HEAD", "/app/qBittorrent-VueTorrent/", nil))
 	if w.Code != http.StatusOK {
 		t.Fatalf("HEAD status = %d", w.Code)
 	}
@@ -519,7 +540,7 @@ func TestServeHTTPHeadDoesNotSendBody(t *testing.T) {
 
 func TestServeHTTPRejectsOversizedBody(t *testing.T) {
 	gw := newTestGW(t, "http://127.0.0.1:1", "")
-	r := newReq("POST", "/app/qbittorrent/api/v2/torrents/add", nil)
+	r := newReq("POST", "/app/qBittorrent-VueTorrent/api/v2/torrents/add", nil)
 	r.ContentLength = maxBodyBytes + 1
 	w := serve(gw, r)
 	if w.Code != http.StatusRequestEntityTooLarge {
@@ -539,12 +560,12 @@ func TestServeHTTPUpstreamDown(t *testing.T) {
 	_ = ln.Close() // 端口立刻没人监听
 
 	gw := newTestGW(t, "http://"+addr, "")
-	w := serve(gw, newReq("GET", "/app/qbittorrent/", nil))
+	w := serve(gw, newReq("GET", "/app/qBittorrent-VueTorrent/", nil))
 	if w.Code != http.StatusBadGateway {
 		t.Fatalf("GET status = %d, want 502", w.Code)
 	}
 
-	w = serve(gw, newReq("POST", "/app/qbittorrent/api/v2/torrents/add", strings.NewReader("x")))
+	w = serve(gw, newReq("POST", "/app/qBittorrent-VueTorrent/api/v2/torrents/add", strings.NewReader("x")))
 	if w.Code != http.StatusBadGateway {
 		t.Fatalf("POST status = %d, want 502", w.Code)
 	}
@@ -560,12 +581,12 @@ func TestServeHTTPUpstreamDown(t *testing.T) {
 func TestOwnedAPITokenGuard(t *testing.T) {
 	gw := newTestGW(t, "http://127.0.0.1:1", "")
 
-	w := serve(gw, newReq("GET", "/app/qbittorrent/api/update/status", nil))
+	w := serve(gw, newReq("GET", "/app/qBittorrent-VueTorrent/api/update/status", nil))
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("missing token status = %d, want 403", w.Code)
 	}
 
-	r := newReq("GET", "/app/qbittorrent/api/update/status", nil)
+	r := newReq("GET", "/app/qBittorrent-VueTorrent/api/update/status", nil)
 	r.Header.Set("X-Qbt-Token", gw.apiToken)
 	w = serve(gw, r)
 	if w.Code != http.StatusOK {
@@ -579,14 +600,14 @@ func TestOwnedAPITokenGuard(t *testing.T) {
 		t.Fatalf("payload = %v", payload)
 	}
 
-	r = newReq("GET", "/app/qbittorrent/api/update/status", nil)
+	r = newReq("GET", "/app/qBittorrent-VueTorrent/api/update/status", nil)
 	r.Header.Set("X-Qbt-Token", gw.apiToken)
 	r.Header.Set("Sec-Fetch-Site", "cross-site")
 	if w := serve(gw, r); w.Code != http.StatusForbidden {
 		t.Fatalf("cross-site status = %d, want 403", w.Code)
 	}
 
-	r = newReq("GET", "/app/qbittorrent/api/update/download", nil)
+	r = newReq("GET", "/app/qBittorrent-VueTorrent/api/update/download", nil)
 	if w := serve(gw, r); w.Code != http.StatusNotFound {
 		t.Fatalf("missing package status = %d, want 404", w.Code)
 	}
@@ -600,7 +621,7 @@ func TestDownloadPathEndpoint(t *testing.T) {
 	}
 	gw := newTestGW(t, "http://127.0.0.1:1", cfg)
 
-	r := newReq("GET", "/app/qbittorrent/api/download-path", nil)
+	r := newReq("GET", "/app/qBittorrent-VueTorrent/api/download-path", nil)
 	r.Header.Set("X-Qbt-Token", gw.apiToken)
 	w := serve(gw, r)
 	if w.Code != http.StatusOK {
@@ -641,7 +662,7 @@ func TestSetSavePathValidation(t *testing.T) {
 		{"newline", `{"path":"/vol1/a\nWebUI\\LocalHostAuth=false"}`, http.StatusBadRequest},
 	}
 	for _, tc := range cases {
-		r := newReq("POST", "/app/qbittorrent/api/set-save-path", strings.NewReader(tc.body))
+		r := newReq("POST", "/app/qBittorrent-VueTorrent/api/set-save-path", strings.NewReader(tc.body))
 		r.Header.Set("X-Qbt-Token", gw.apiToken)
 		r.Header.Set("Content-Type", "application/json")
 		if w := serve(gw, r); w.Code != tc.want {
@@ -651,7 +672,7 @@ func TestSetSavePathValidation(t *testing.T) {
 
 	// 合法路径：目录会被创建、配置被改写；后端不可用 → applied=false 但仍 200
 	dir := filepath.Join(t.TempDir(), "downloads")
-	r := newReq("POST", "/app/qbittorrent/api/set-save-path",
+	r := newReq("POST", "/app/qBittorrent-VueTorrent/api/set-save-path",
 		strings.NewReader(fmt.Sprintf(`{"path":%q}`, dir)))
 	r.Header.Set("X-Qbt-Token", gw.apiToken)
 	w := serve(gw, r)
@@ -677,7 +698,7 @@ func TestMCPConfigEndpoint(t *testing.T) {
 	}
 	gw := newTestGW(t, "http://127.0.0.1:1", cfg)
 
-	r := newReq("GET", "/app/qbittorrent/api/mcp/config", nil)
+	r := newReq("GET", "/app/qBittorrent-VueTorrent/api/mcp/config", nil)
 	r.Header.Set("X-Qbt-Token", gw.apiToken)
 	w := serve(gw, r)
 	if w.Code != http.StatusOK {
@@ -702,7 +723,7 @@ func TestMCPConfigEndpoint(t *testing.T) {
 	}
 
 	body := `{"enabled":true,"port":8099,"allowDangerous":true}`
-	r = newReq("POST", "/app/qbittorrent/api/mcp/config", strings.NewReader(body))
+	r = newReq("POST", "/app/qBittorrent-VueTorrent/api/mcp/config", strings.NewReader(body))
 	r.Header.Set("X-Qbt-Token", gw.apiToken)
 	if w := serve(gw, r); w.Code != http.StatusOK {
 		t.Fatalf("POST status = %d: %s", w.Code, w.Body.String())
@@ -716,14 +737,14 @@ func TestMCPConfigEndpoint(t *testing.T) {
 	}
 
 	// 非法端口
-	r = newReq("POST", "/app/qbittorrent/api/mcp/config", strings.NewReader(`{"enabled":true,"port":80}`))
+	r = newReq("POST", "/app/qBittorrent-VueTorrent/api/mcp/config", strings.NewReader(`{"enabled":true,"port":80}`))
 	r.Header.Set("X-Qbt-Token", gw.apiToken)
 	if w := serve(gw, r); w.Code != http.StatusBadRequest {
 		t.Fatalf("bad port status = %d, want 400", w.Code)
 	}
 
 	// 不支持的方法
-	r = newReq("DELETE", "/app/qbittorrent/api/mcp/config", nil)
+	r = newReq("DELETE", "/app/qBittorrent-VueTorrent/api/mcp/config", nil)
 	r.Header.Set("X-Qbt-Token", gw.apiToken)
 	if w := serve(gw, r); w.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("DELETE status = %d, want 405", w.Code)
@@ -798,6 +819,13 @@ func TestCompareVersion(t *testing.T) {
 		{"5.3.1-9", "5.3.2-1", 1},  // 版本线优先于修订号
 		{"5.3.1-99", "5.3.1.1", 1}, // -N 压不过同前缀四段历史版本（v2 更新）
 		{"5.3.1.1", "5.3.1-99", -1},
+		// 历史四段 5.3.1.0：第 4 段为 0，补零后等价于 5.3.1-0，因此不会挡住 5.3.1-N
+		// 的更新（不需要额外的「版本归一化」）。第 4 段非 0 的历史版本仍按点分判为更高。
+		{"5.3.1.0", "5.3.1-2", 1},
+		{"5.3.1.0", "5.3.1-1", 1},
+		{"5.3.1.0", "5.3.1", 0},
+		{"5.3.1", "5.3.1.0", 0},
+		{"5.3.1.0", "5.3.1.1", 1},
 	}
 	for _, tc := range cases {
 		if got := compareVersion(tc.a, tc.b); got != tc.want {
@@ -808,6 +836,9 @@ func TestCompareVersion(t *testing.T) {
 
 // TestReFpkVersion 锁定更新包文件名的版本提取：-N 修订号必须一起取到，
 // 否则下载校验会拿 "5.3.1" 去比 API 返回的 "5.3.1-1"，更新被误判为版本不一致。
+//
+// 正则不写死包名（资产名里的包名是 appname，会随改名变化），只锁死
+// 「-<版本>-<架构>.fpk」这个尾巴。
 func TestReFpkVersion(t *testing.T) {
 	cases := []struct {
 		name, want string
@@ -816,6 +847,10 @@ func TestReFpkVersion(t *testing.T) {
 		{"qbittorrent-5.3.1-10-arm64.fpk", "5.3.1-10"},
 		{"qbittorrent-5.3.1.1-amd64.fpk", "5.3.1.1"},
 		{"qbittorrent-5.3.1-arm64.fpk", "5.3.1"},
+		// 改名后的资产名（含 -N 修订号与四段历史版本）
+		{"qBittorrent-VueTorrent-5.3.1-2-amd64.fpk", "5.3.1-2"},
+		{"qBittorrent-VueTorrent-5.3.1-10-arm64.fpk", "5.3.1-10"},
+		{"qBittorrent-VueTorrent-5.3.1-arm64.fpk", "5.3.1"},
 	}
 	for _, tc := range cases {
 		m := reFpkVersion.FindStringSubmatch(tc.name)
@@ -823,8 +858,37 @@ func TestReFpkVersion(t *testing.T) {
 			t.Errorf("reFpkVersion(%q) = %v, want %q", tc.name, m, tc.want)
 		}
 	}
-	if reFpkVersion.MatchString("other-5.3.1-1-amd64.fpk") {
-		t.Error("reFpkVersion 不应匹配非 qbittorrent 资产名")
+	if reFpkVersion.MatchString("qBittorrent-VueTorrent-5.3.1-2-amd64.fpk.sha256") {
+		t.Error("reFpkVersion 不应匹配非 .fpk 结尾的文件")
+	}
+}
+
+// TestFpkAssetMatches 锁定「更新包资产属于本应用」的判定。
+//
+// 改名（appname: qbittorrent -> qBittorrent-VueTorrent）之后，资产名里的包名部分
+// 跟着变；判定必须按当前 appname 收紧，否则会去装旧包名的包（装错包比不更新更糟）。
+func TestFpkAssetMatches(t *testing.T) {
+	app := "qBittorrent-VueTorrent"
+	cases := []struct {
+		name string
+		arch string
+		want bool
+	}{
+		{"qBittorrent-VueTorrent-5.3.1-2-amd64.fpk", "amd64", true},
+		{"qBittorrent-VueTorrent-5.3.1-2-arm64.fpk", "arm64", true},
+		{"qBittorrent-VueTorrent-5.3.1-2-arm64.fpk", "amd64", false}, // 架构不符
+		{"qbittorrent-5.3.1-1-amd64.fpk", "amd64", false},            // 旧包名，不是本应用
+		{"qBittorrent-VueTorrent-debug-amd64.fpk", "amd64", true},    // 版本形态不限制
+		{"qBittorrent-VueTorrent-5.3.1-2-amd64.fpk.sha256", "amd64", false},
+		{"other-5.3.1-2-amd64.fpk", "amd64", false},
+	}
+	for _, tc := range cases {
+		if got := fpkAssetMatches(tc.name, tc.arch, app); got != tc.want {
+			t.Errorf("fpkAssetMatches(%q,%q) = %v, want %v", tc.name, tc.arch, got, tc.want)
+		}
+	}
+	if fpkAssetMatches("qBittorrent-VueTorrent-5.3.1-2-amd64.fpk", "amd64", "") {
+		t.Error("appname 为空时不应匹配任何资产")
 	}
 }
 
@@ -889,7 +953,7 @@ func TestWebSocketTunnel(t *testing.T) {
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
 
-	req := "GET /app/qbittorrent/ws?x=1 HTTP/1.1\r\n" +
+	req := "GET /app/qBittorrent-VueTorrent/ws?x=1 HTTP/1.1\r\n" +
 		"Host: gw.local\r\n" +
 		"Upgrade: websocket\r\n" +
 		"Connection: Upgrade\r\n" +
@@ -1020,11 +1084,11 @@ func TestIsHashedAsset(t *testing.T) {
 func TestRewriteReferer(t *testing.T) {
 	backend := "http://127.0.0.1:8080"
 	cases := map[string]string{
-		"https://nas.example.com/app/qbittorrent/": "http://127.0.0.1:8080/app/qbittorrent/",
-		"http://nas.example.com":                   backend,
-		"ftp://nas.example.com/app":                "ftp://nas.example.com/app",
-		"http:///no-host":                          "http:///no-host",
-		"":                                         "",
+		"https://nas.example.com/app/qBittorrent-VueTorrent/": "http://127.0.0.1:8080/app/qBittorrent-VueTorrent/",
+		"http://nas.example.com":                              backend,
+		"ftp://nas.example.com/app":                           "ftp://nas.example.com/app",
+		"http:///no-host":                                     "http:///no-host",
+		"":                                                    "",
 	}
 	for in, want := range cases {
 		if got := rewriteReferer(in, backend); got != want {

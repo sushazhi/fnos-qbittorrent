@@ -136,3 +136,7 @@ build-output/
 # 测试脚本凭据（通过环境变量 QBT_NAS_HOST/USER/PASS 提供，绝不提交）
 .env
 *.secret
+
+# fnpack 打包时的独立临时目录（必须在打包目录之外，见 build.py 的 run_fnpack）
+.fnpack-scratch/
+

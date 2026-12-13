@@ -38,7 +38,7 @@
 </div>
 <script>
 /*
- * 目录授权回调页（网关在 /app/qbittorrent/__qb-pick-callback.html 直接返回本页）。
+ * 目录授权回调页（网关在 /app/<appname>/__qb-pick-callback.html 直接返回本页）。
  *
  * 系统授权完成后会把 status / error / method / appName / state / path(JSON) 拼在
  * redirectUri 上；本页只做三件事：
@@ -79,10 +79,14 @@
     }
   } catch (e) {}
 
-  var ok = payload.status === 'success' && payload.paths.length > 0;
+  // authorize-* 通道只做授权、不选路径，回调里没有 path：此时 status=success
+  // 本身就是成功，不能因为 paths 为空就说「未完成」。
+  var ok = payload.status === 'success';
   var msg = document.getElementById('qb-msg');
-  if (ok) {
+  if (ok && payload.paths.length > 0) {
     msg.textContent = '已选择，正在返回…';
+  } else if (ok) {
+    msg.textContent = /^authorize/.test(payload.method) ? '已授权，正在返回…' : '已完成，正在返回…';
   } else if (payload.status === 'cancel') {
     msg.textContent = '已取消，正在返回…';
   } else if (payload.error) {

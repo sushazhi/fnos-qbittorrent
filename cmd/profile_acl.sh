@@ -49,6 +49,34 @@ qbt_repair_profile_acls() {
     return 0
 }
 
+# qbt_ensure_exec_bits <dir> [<dir> ...]
+# 补可执行位：npm/fnpack 的打包机若是 Windows，会把所有文件写成 0666（NTFS 没有
+# POSIX 权限位），装到 fnOS 后 bin/*（nox / 网关 / MCP）与 cmd/* 都没有 x 位。
+#
+# 为什么必须修：生命周期脚本本身由 fnOS 用 sh 调起，缺 x 位不影响；但 nox、网关、
+# MCP 都是**直接执行**的。cmd/main 里对网关的判断是 `[ -x "$GATEWAY_BIN" ]`，缺位时
+# 会打印 "gateway binary missing" 并静默跳过代理 —— 表现是 fnOS 桌面里一直
+# Bad Gateway / 白屏，而 daemon 其实跑得好好的，极难排查。
+#
+# Linux/macOS（CI）构建的包本来就是 755，重复 chmod 没有副作用，只是逐个 stat 一遍。
+qbt_ensure_exec_bits() {
+    local d f n=0
+    for d in "$@"; do
+        [ -n "$d" ] && [ -d "$d" ] || continue
+        for f in "$d"/*; do
+            [ -f "$f" ] || continue
+            [ -x "$f" ] && continue
+            if chmod +x "$f" 2>/dev/null; then
+                n=$((n + 1))
+            fi
+        done
+    done
+    if [ "$n" -gt 0 ]; then
+        echo "已补可执行位: ${n} 个文件（0666 打包产物）"
+    fi
+    return 0
+}
+
 # qbt_clean_profile_lock <data_dir>
 # 清理残留实例锁。调用方必须已确认本应用没有实例在运行。
 qbt_clean_profile_lock() {

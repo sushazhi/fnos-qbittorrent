@@ -104,6 +104,22 @@ else
     echo "服务已处于停止状态"
 fi
 
+# ---------------------------------------------------------------------------
+# 旧包名数据迁移（qbittorrent -> qBittorrent-VueTorrent）
+#
+# 从旧包名装过来的用户走的是「安装」而不是「升级」，正常情况下由 install_init 迁移；
+# 但如果旧包的 install_init 没跑到，或用户先在应用中心卸载旧包再装新包，这里补一次。
+#
+# ⚠️ 必须放在下面的「备份」之前：upgrade_callback 会用共享备份**整体覆盖**数据目录，
+#    迁移若发生在备份之后，刚迁移进来的数据会被备份覆盖掉（用户任务全丢）。
+# 脚本幂等：新目录已有真实任务就跳过，不会覆盖升级流程已恢复的数据。
+# ---------------------------------------------------------------------------
+MIGRATE_BIN="${CMD_DIR}/migrate_from_qbittorrent"
+[ -f "$MIGRATE_BIN" ] || MIGRATE_BIN="/var/apps/qBittorrent-VueTorrent/cmd/migrate_from_qbittorrent"
+if [ -f "$MIGRATE_BIN" ]; then
+    bash "$MIGRATE_BIN" || echo "警告：旧包名数据迁移未完成（旧数据已保留），可稍后手动执行 bash ${MIGRATE_BIN}"
+fi
+
 # 处理数据
 echo "[2/3] Processing data based on user preference..."
 

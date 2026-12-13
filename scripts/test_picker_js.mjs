@@ -95,6 +95,7 @@ function makeDom(html, opts = {}) {
   const win = dom.window;
   win.__opened = [];
   win.__fetches = [];
+  win.__probed = [];
   win.open = function (href, target, features) {
     win.__opened.push({ href, target, features });
     if (opts.blockPopup) return null;
@@ -103,6 +104,14 @@ function makeDom(html, opts = {}) {
   win.fetch = function (input, init) {
     const target = String(input);
     win.__fetches.push({ url: target, init });
+    if (target.indexOf('/api/check-dir') >= 0) {
+      // 默认：探针通过（老网关没有该端点时前端也按「放行」处理）
+      let body = {};
+      try { body = JSON.parse((init && init.body) || '{}'); } catch (e) {}
+      win.__probed.push(body.path);
+      const res = opts.checkDir ? opts.checkDir(body.path) : null;
+      return Promise.resolve({ json: () => Promise.resolve(res || { success: true, ok: true, path: body.path }) });
+    }
     if (target.indexOf('/api/convert-path') >= 0) {
       return Promise.resolve({ json: () => Promise.resolve({ success: true, displayPath: '/语义路径/下载' }) });
     }
@@ -548,7 +557,7 @@ console.log('\n[4] 空页面与脱网关页面');
 {
   const empty = makeDom('<!doctype html><html><body><p>nothing</p></body></html>');
   await tick();
-  check('空页面正常加载', !!empty.window.__qbPick && empty.window.__qbPick.version === '1.0.0');
+  check('空页面正常加载', !!empty.window.__qbPick && empty.window.__qbPick.version === empty.window.__qbPickLoaded);
 
   const offGateway = makeDom('<!doctype html><html><body><input id="x" class="pathDirectory"></body></html>',
     { url: 'http://nas.local:8080/' });
@@ -689,6 +698,232 @@ console.log('\n[6] 授权回调页');
   check('无 opener 时暂存结果，供返回后提示',
     !!noOpener.win.sessionStorage.getItem('qbPickLastResult'));
   check('无 opener 时不关窗', !noOpener.isClosed());
+}
+
+// ---------------------------------------------------------------------------
+// 7. 选完的「授权体检」：写探针 → 未授权提示 → 补授权 → 重新回填
+// ---------------------------------------------------------------------------
+console.log('\n[7] 选择后的授权体检');
+{
+  // 7a. 探针说不可写：不填值，弹带「去授权」按钮的提示
+  let denied = true;
+  const probes = [];
+  const dom = makeDom('<!doctype html><html><body><input id="p" class="pathDirectory"></body></html>', {
+    checkDir(path) {
+      probes.push(path);
+      return denied
+        ? { success: true, ok: false, errno: 'eacces', message: '没有写入权限', path }
+        : { success: true, ok: true, path };
+    },
+  });
+  const win = dom.window;
+  const doc = win.document;
+  await tick();
+  const input = doc.querySelector('#p');
+
+  clickButton(input);
+  deliver(win, authState(win.__opened[win.__opened.length - 1].href), ['/vol1/1000/locked']);
+  await tick(60);
+
+  check('选了但写不进去时不回填', input.value === '', JSON.stringify(input.value));
+  check('探针请求带上了所选路径', probes[0] === '/vol1/1000/locked', JSON.stringify(probes));
+  const warn = doc.querySelector('.qb-pick-toast.error');
+  check('给出「未授权」提示', !!warn && /授权/.test(warn.textContent), warn ? warn.textContent : '');
+  const action = warn && warn.querySelector('button.qb-pick-toast-action');
+  check('提示里带「去授权」按钮', !!action && /授权/.test(action.textContent), action ? action.textContent : '');
+  const lp1 = win.__qbPick.diag().lastPick || {};
+  check('diag 记录 decision=denied / reason=unauthorized:eacces',
+    lp1.decision === 'denied' && lp1.reason === 'unauthorized:eacces', JSON.stringify(lp1));
+
+  // 7b. 点「去授权」→ 走 authorize-user-file（不是 pick），成功后重探并回填
+  const openedBefore = win.__opened.length;
+  action.click();
+  await tick(60);
+  const authOpened = win.__opened.slice(openedBefore);
+  check('打开的是 authorize-user-file 授权页',
+    authOpened.length === 1 && authOpened[0].href.indexOf('/app-auth/authorize-user-file?') > 0,
+    JSON.stringify(authOpened));
+  check('授权 URL 带上要授权的 path（含编码）',
+    !!authOpened[0] && decodeURIComponent(authOpened[0].href).indexOf('path=/vol1/1000/locked') > 0,
+    authOpened[0] && authOpened[0].href);
+  check('授权 URL 不再带选择器参数',
+    !!authOpened[0] && authOpened[0].href.indexOf('directory=true') < 0 && authOpened[0].href.indexOf('sidebarGroup=') < 0,
+    authOpened[0] && authOpened[0].href);
+
+  denied = false;
+  const probesBefore = probes.length;
+  deliver(win, authState(authOpened[0].href), [], 'success');
+  await tick(80);
+  check('授权回调后重新探针', probes.length > probesBefore, JSON.stringify(probes));
+  check('授权通过后回填输入框', input.value === '/vol1/1000/locked', input.value);
+  const lp2 = win.__qbPick.diag().lastPick || {};
+  check('diag 记录 reason=authorized', lp2.reason === 'authorized', JSON.stringify(lp2));
+
+  // 7c. 共享空间目录走 authorize-shared-file
+  let sharedProbe = { success: true, ok: false, errno: 'eacces', path: '/vol1/@appshare/team/dl' };
+  const domShared = makeDom('<!doctype html><html><body><input id="s" class="pathDirectory"></body></html>', {
+    checkDir: () => sharedProbe,
+  });
+  const winS = domShared.window;
+  await tick();
+  clickButton(winS.document.querySelector('#s'));
+  deliver(winS, authState(winS.__opened[winS.__opened.length - 1].href), ['/vol1/@appshare/team/dl']);
+  await tick(60);
+  const sAction = winS.document.querySelector('.qb-pick-toast-action');
+  check('共享空间提示带「去授权」按钮', !!sAction);
+  const sBefore = winS.__opened.length;
+  sAction.click();
+  await tick(60);
+  const sOpen = winS.__opened.slice(sBefore);
+  check('共享空间走 authorize-shared-file',
+    sOpen.length === 1 && sOpen[0].href.indexOf('/app-auth/authorize-shared-file?') > 0,
+    JSON.stringify(sOpen));
+  check('isSharedPath 判定共享空间', winS.__qbPick.isSharedPath('/vol1/@appshare/x') === true &&
+    winS.__qbPick.isSharedPath('/vol1/1000/x') === false);
+
+  // 7d. 用户在授权页取消/被拒：不回填，给出可执行提示
+  denied = true;
+  const domDeny = makeDom('<!doctype html><html><body><input id="d" class="pathDirectory"></body></html>', {
+    checkDir: () => ({ success: true, ok: false, errno: 'eacces', path: '/vol1/1000/deny' }),
+  });
+  const winD = domDeny.window;
+  await tick();
+  const inputD = winD.document.querySelector('#d');
+  clickButton(inputD);
+  deliver(winD, authState(winD.__opened[winD.__opened.length - 1].href), ['/vol1/1000/deny']);
+  await tick(60);
+  const dAction = winD.document.querySelector('.qb-pick-toast-action');
+  dAction.click();
+  await tick(60);
+  const dHref = winD.__opened[winD.__opened.length - 1].href;
+  winD.dispatchEvent(new winD.MessageEvent('message', {
+    origin: 'http://nas.local',
+    data: { type: 'qb:pick', state: authState(dHref), status: 'error', error: 'access_denied', paths: [] },
+  }));
+  await tick(60);
+  check('授权被拒后不回填', inputD.value === '', inputD.value);
+  const denyToast = [...winD.document.querySelectorAll('.qb-pick-toast.error')].pop();
+  check('授权被拒给出提示并建议换目录', !!denyToast && /换一个目录/.test(denyToast.textContent),
+    denyToast ? denyToast.textContent : '');
+  check('diag 记录 authorize-denied', (winD.__qbPick.diag().lastPick || {}).reason === 'authorize-denied',
+    JSON.stringify(winD.__qbPick.diag().lastPick));
+
+  // 7e. 目录不存在 / 不是目录：直接报错，不引导去授权
+  const domGone = makeDom('<!doctype html><html><body><input id="g" class="pathDirectory"></body></html>', {
+    checkDir: () => ({ success: true, ok: false, errno: 'enoent', message: '目录不存在', path: '/vol1/gone' }),
+  });
+  const winG = domGone.window;
+  await tick();
+  clickButton(winG.document.querySelector('#g'));
+  deliver(winG, authState(winG.__opened[winG.__opened.length - 1].href), ['/vol1/gone']);
+  await tick(60);
+  check('目录不存在时不回填',
+    winG.document.querySelector('#g').value === '', winG.document.querySelector('#g').value);
+  check('目录不存在时不引导授权（不出现「去授权」按钮）',
+    !winG.document.querySelector('.qb-pick-toast-action'));
+  check('diag 记录 reason=enoent', (winG.__qbPick.diag().lastPick || {}).reason === 'enoent',
+    JSON.stringify(winG.__qbPick.diag().lastPick));
+
+  // 7e2. 只读空间 / 空间满：补授权解决不了，不弹「去授权」
+  const domRO = makeDom('<!doctype html><html><body><input id="ro" class="pathDirectory"></body></html>', {
+    checkDir: () => ({ success: true, ok: false, errno: 'erofs', message: '存储空间是只读的', path: '/vol2/ro' }),
+  });
+  const winRO = domRO.window;
+  await tick();
+  clickButton(winRO.document.querySelector('#ro'));
+  deliver(winRO, authState(winRO.__opened[winRO.__opened.length - 1].href), ['/vol2/ro']);
+  await tick(60);
+  const roToast = winRO.document.querySelector('.qb-pick-toast.error');
+  check('只读空间说明原因', !!roToast && /只读/.test(roToast.textContent), roToast ? roToast.textContent : '');
+  check('只读空间不引导去授权', !winRO.document.querySelector('.qb-pick-toast-action'));
+  check('只读空间不回填', winRO.document.querySelector('#ro').value === '',
+    winRO.document.querySelector('#ro').value);
+
+  // 7f. 老网关没有 /api/check-dir（接口失败/无 ok 字段）：放行，不回退成「不能用」
+  const domOld = makeDom('<!doctype html><html><body><input id="o" class="pathDirectory"></body></html>', {
+    checkDir: () => ({ success: false, error: 'not found' }),
+  });
+  const winO = domOld.window;
+  await tick();
+  clickButton(winO.document.querySelector('#o'));
+  deliver(winO, authState(winO.__opened[winO.__opened.length - 1].href), ['/vol1/1000/ok']);
+  await tick(60);
+  check('探针不可用时仍然回填', winO.document.querySelector('#o').value === '/vol1/1000/ok',
+    winO.document.querySelector('#o').value);
+  check('探针不可用时不弹未授权提示', !winO.document.querySelector('.qb-pick-toast-action'));
+
+  // 7g. 文件字段：校验所在目录，不是文件本身
+  const fileProbe = [];
+  const domFile = makeDom('<!doctype html><html><body><input id="f" class="pathFile"></body></html>', {
+    checkDir: (p) => { fileProbe.push(p); return { success: true, ok: true, path: p }; },
+  });
+  const winF = domFile.window;
+  await tick();
+  clickButton(winF.document.querySelector('#f'));
+  deliver(winF, authState(winF.__opened[winF.__opened.length - 1].href), ['/vol1/1000/dl/file.torrent']);
+  await tick(60);
+  check('.pathFile 字段探针校验父目录', fileProbe[0] === '/vol1/1000/dl', JSON.stringify(fileProbe));
+  check('.pathFile 字段正常回填', winF.document.querySelector('#f').value === '/vol1/1000/dl/file.torrent',
+    winF.document.querySelector('#f').value);
+
+  // 7h. 标题栏「选择下载目录」同样先探针再写配置
+  const defaultProbe = [];
+  let defaultDenied = true;
+  const domDefault = makeDom('<!doctype html><html><body><p>x</p></body></html>', {
+    checkDir(p) {
+      defaultProbe.push(p);
+      return defaultDenied ? { success: true, ok: false, errno: 'eacces', path: p } : { success: true, ok: true, path: p };
+    },
+  });
+  const winDef = domDefault.window;
+  await tick();
+  winDef.__qbPick.pickIntoDefault();
+  await tick(60);
+  deliver(winDef, authState(winDef.__opened[winDef.__opened.length - 1].href), ['/vol1/1000/default-dl']);
+  await tick(80);
+  check('默认目录未授权时不写 set-save-path',
+    winDef.__fetches.filter((f) => f.url.indexOf('/api/set-save-path') >= 0).length === 0,
+    JSON.stringify(winDef.__fetches.map((f) => f.url)));
+  defaultDenied = false;
+  const defAction = winDef.document.querySelector('.qb-pick-toast-action');
+  check('默认目录未授权时提示「去授权」', !!defAction);
+  defAction.click();
+  await tick(60);
+  deliver(winDef, authState(winDef.__opened[winDef.__opened.length - 1].href), [], 'success');
+  await tick(120);
+  check('授权后写 set-save-path',
+    winDef.__fetches.filter((f) => f.url.indexOf('/api/set-save-path') >= 0).length === 1,
+    JSON.stringify(winDef.__fetches.map((f) => f.url)));
+}
+
+// ---------------------------------------------------------------------------
+// 8. authorize-* 回调（没有 path 的成功回调）
+// ---------------------------------------------------------------------------
+console.log('\n[8] 授权回调（authorize-* 无 path）');
+{
+  const html = fs.readFileSync(path.join(repoRoot, 'gateway/assets/pick-callback.html'), 'utf8');
+  const script = (html.match(/<script>([\s\S]*?)<\/script>/) || [])[1] || '';
+  const dom = new JSDOM(html, {
+    url: 'http://nas.local/app/qbittorrent/__qb-pick-callback.html' +
+      '?status=success&state=az1&method=authorizeUserFile',
+    runScripts: 'outside-only',
+    pretendToBeVisual: true,
+  });
+  const win = dom.window;
+  const sent = [];
+  Object.defineProperty(win, 'opener', {
+    value: { closed: false, postMessage: (m, o) => sent.push({ m, o }) },
+    configurable: true,
+  });
+  win.close = () => {};
+  win.eval(script);
+  check('authorize 成功回调仍然 postMessage', sent.length === 1 && sent[0].m.status === 'success',
+    JSON.stringify(sent));
+  check('authorize 回调 paths 为空但不是失败', !!sent[0] && sent[0].m.paths.length === 0 &&
+    sent[0].m.status === 'success', JSON.stringify(sent[0] && sent[0].m));
+  check('页面提示「已授权」而不是「未完成」',
+    win.document.getElementById('qb-msg').textContent.indexOf('已授权') >= 0,
+    win.document.getElementById('qb-msg').textContent);
 }
 
 console.log('');

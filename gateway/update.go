@@ -72,9 +72,34 @@ var (
 	errNoPackage  = errors.New("未找到更新包")
 )
 
-// reFpkVersion 从更新包文件名里提取版本号（qbittorrent-5.3.1-1-amd64.fpk / qbittorrent-5.3.1-amd64.fpk）。
+// appName 是包标识（manifest 的 appname），与网关路径前缀 appPrefix 的末段一致。
+//
+// 发布资产名是 <appname>-<版本>-<架构>.fpk，CI 直接取 manifest 的 appname 拼出来。
+// 以前这里写死 "qbittorrent"：appname 改成 qBittorrent-VueTorrent 之后，
+// 「找更新包资产」与「从资产名提取版本号」两处匹配全部静默失效 ——
+// 表现是应用内永远检测不到更新包（或更新因版本不一致被误判失败）。
+// 现在统一从 appPrefix 推导，改名只需要改 core.go 一处。
+var appName = path.Base(appPrefix)
+
+// reFpkVersion 从更新包文件名里提取版本号（<包名>-<版本>-<架构>.fpk）。
+//
+// 不写死包名：资产名里的包名部分是 appname，改名后写死的前缀会匹配不上。
 // 末尾的 -N 是打包修订号，必须一起取到：只取点分段会把 5.3.1-1 误判成 5.3.1。
-var reFpkVersion = regexp.MustCompile(`qbittorrent-([\d.]+(?:-\d+)?)-`)
+var reFpkVersion = regexp.MustCompile(`-(\d[\d.]*(?:-\d+)?)-(?:amd64|arm64)\.fpk$`)
+
+// fpkAssetMatches 判断某个 GitHub 资产是不是「本应用的指定架构更新包」。
+//
+// 同一个 release 里可能还挂着别的产物（旧包名的包、调试包），装错包比不更新更糟，
+// 所以两边都要收紧：文件名前缀必须是本应用的 appname，后缀必须是 -<arch>.fpk。
+// 大小写按不敏感比较，GitHub 资产名大小写由上传方决定。
+func fpkAssetMatches(name, arch, app string) bool {
+	lower := strings.ToLower(name)
+	if app == "" || arch == "" {
+		return false
+	}
+	return strings.HasPrefix(lower, strings.ToLower(app)+"-") &&
+		strings.HasSuffix(lower, "-"+strings.ToLower(arch)+".fpk")
+}
 
 // ---------------------------------------------------------------------------
 // Updater
@@ -198,7 +223,7 @@ func (u *Updater) StartInstall() error {
 
 // PackagePath 返回更新包的落盘路径（文件名带 pid，多次点击不会互相覆盖）。
 func (u *Updater) PackagePath() string {
-	return filepath.Join(u.updateDir(), fmt.Sprintf("qbittorrent-update-%d.fpk", os.Getpid()))
+	return filepath.Join(u.updateDir(), fmt.Sprintf("%s-update-%d.fpk", appName, os.Getpid()))
 }
 
 // PackageName 返回下载时使用的文件名（优先用 GitHub 资产名）。
@@ -213,7 +238,7 @@ func (u *Updater) PackageName() string {
 	if version == "" {
 		version = u.currentVersion()
 	}
-	return "qbittorrent-" + version + ".fpk"
+	return appName + "-" + version + ".fpk"
 }
 
 // performUpdate 是后台更新流程：按「直连 → 各加速源」顺序下载，逐个校验。
@@ -596,6 +621,11 @@ func validateFPK(fpkPath string) (bool, string) {
 // 5.3.1-2 > 5.3.1-1、5.3.1-10 > 5.3.1-9；而 5.3.1-9 < 5.3.1.1 —— 四段的历史
 // 版本点分段更大，-N 只在同一版本线内生效。
 //
+// 历史四段 5.3.1.0 不需要额外归一化：它的第 4 段是 0，补零比较后等价于 5.3.1-0，
+// 自然小于 5.3.1-2（见 TestCompareVersion）。真正看不到更新的是**已经装在用户机器上
+// 的旧包**——那版比较器只比到较短的一侧、四段对三段直接判「更旧」，代码不在本仓库
+// 可改范围，只能让这批用户手动安装一次。
+//
 // 非数字点分段或 -N 不是纯数字时按 0 处理：Python 会抛 ValueError 让接口 500，
 // 这里选择降级，保证版本号里混入异常后缀时仍能给出结果。
 func compareVersion(v1, v2 string) int {
@@ -701,20 +731,21 @@ func fetchLatestVersion() (updateInfo, error) {
 	info.publishedAt = data.PublishedAt
 	info.releaseURL = data.HTMLURL
 
-	archSuffix := "-" + updateArch() + ".fpk"
 	idx := -1
 	for i, a := range data.Assets {
-		if strings.HasSuffix(a.Name, archSuffix) && strings.Contains(a.Name, "qbittorrent") {
+		if fpkAssetMatches(a.Name, updateArch(), appName) {
 			idx = i
 			break
 		}
 	}
 	if idx < 0 {
-		// 架构专属包缺失时退而求其次：任取第一个名字里带 qbittorrent 的 .fpk。
-		// 这里仍要求含 qbittorrent 与 Python 一致：同一个 release 可能挂着签名包/
-		// 调试包，装错包比不更新更糟。
+		// 架构专属包缺失时退而求其次：取第一个属于本应用的 .fpk。
+		// 这里仍要求文件名前缀是本应用的 appname：同一个 release 可能挂着
+		// 签名包/调试包/旧包名的包，装错包比不更新更糟。
+		lowerPrefix := strings.ToLower(appName) + "-"
 		for i, a := range data.Assets {
-			if strings.HasSuffix(a.Name, ".fpk") && strings.Contains(a.Name, "qbittorrent") {
+			lower := strings.ToLower(a.Name)
+			if strings.HasSuffix(lower, ".fpk") && strings.HasPrefix(lower, lowerPrefix) {
 				idx = i
 				break
 			}
@@ -737,7 +768,9 @@ func (u *Updater) currentVersion() string {
 	if u.gw != nil && u.gw.configPath != "" {
 		paths = append(paths, filepath.Join(filepath.Dir(u.gw.configPath), "..", "manifest"))
 	}
-	paths = append(paths, "/var/apps/qbittorrent/manifest")
+	// 生命周期目录按 appname 推导，不再写死旧包名 qbittorrent：
+	// appname 改名后旧路径不存在，这一路兜底会静默失效，只剩 TRIM_APPVER 可用。
+	paths = append(paths, filepath.Join("/var/apps", path.Base(appPrefix), "manifest"))
 	for _, p := range paths {
 		if v, ok := readManifestVersion(p); ok {
 			return v

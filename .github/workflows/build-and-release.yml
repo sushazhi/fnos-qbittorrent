@@ -51,12 +51,16 @@ jobs:
             runner: ubuntu-24.04-arm
             download_arch: aarch64
             fnpack_arch: arm
+            # manifest 的 platform 取值（官方只有 x86 / arm / all）。
+            # 本包只装一种架构的原生二进制，必须声明对应平台；声明 all 会被审核拒绝。
+            platform: arm
             # `file` 输出里必须出现的架构串，用于断言下载到的确实是目标架构的二进制
             file_token: aarch64
           - arch: amd64
             runner: ubuntu-latest
             download_arch: x86_64
             fnpack_arch: amd64
+            platform: x86
             file_token: x86-64
 
     steps:
@@ -143,6 +147,7 @@ jobs:
             scripts/test_profile_acl.py
             scripts/test_version_scheme.py
             scripts/test_vuetorrent_sync.py
+            scripts/test_migrate_from_legacy.py
           "
           for t in ${TESTS}; do
             if [ ! -f "${t}" ]; then
@@ -429,6 +434,20 @@ jobs:
           chmod +x cmd/* 2>/dev/null || true
           chmod +x app/bin/* 2>/dev/null || true
 
+          # platform 必须按架构写：fnpack 没有平台参数，包内平台声明只来自这份 manifest。
+          # 声明 all 而包内只有一种架构的二进制 → 应用中心审核不通过，所以这里按矩阵
+          # 改写那一行（仓库里的 manifest 保持 all，是本地双架构打包的事实来源）。
+          # 必须在 fnpack build 之前改写：打包后改归档会破坏 checksums/signature。
+          TARGET_PLATFORM="${{ matrix.platform }}"
+          echo "Rewriting manifest platform -> ${TARGET_PLATFORM} (${ARCH})"
+          sed -i -E "s/^platform[[:space:]]*=.*/platform = ${TARGET_PLATFORM}/" manifest
+          grep -n "^platform" manifest
+          DECLARED_PLATFORM=$(grep -E "^platform[[:space:]]*=" manifest | head -1 | sed -E 's/.*=[[:space:]]*//' | tr -d ' \r')
+          if [ "${DECLARED_PLATFORM}" != "${TARGET_PLATFORM}" ]; then
+            echo "::error::manifest platform 改写失败：期望 ${TARGET_PLATFORM}，实际 '${DECLARED_PLATFORM}'"
+            exit 1
+          fi
+
           echo "Verifying required files..."
           for file in manifest ICON.PNG ICON_256.PNG README.md LICENSE THIRD_PARTY_LICENSES.md app cmd config wizard; do
             if [ ! -e "$file" ]; then
@@ -437,6 +456,29 @@ jobs:
             fi
             echo "  ✓ $file"
           done
+
+          # 第三方许可声明随包分发（GPL-2.0 / MIT 合规）：fnpack 只打包固定入口
+          # （manifest / ICON* / LICENSE / app.tgz / cmd / config / wizard），仓库根目录的
+          # THIRD_PARTY_LICENSES.md 进不了 fpk。放进 app/ui/ 才会随 app.tgz 一起走，
+          # 与 build.py 的做法保持一致（无扩展名，避开 fnpack 对 .md 的丢弃）。
+          if [ -f THIRD_PARTY_LICENSES.md ]; then
+            cp THIRD_PARTY_LICENSES.md app/ui/THIRD_PARTY_LICENSES
+            echo "  ✓ Third-party notice staged into app/ui/THIRD_PARTY_LICENSES"
+          else
+            echo "::warning::缺少 THIRD_PARTY_LICENSES.md，包内将不含第三方许可声明"
+          fi
+
+          # 包标识：fnpack 的产物名跟随 manifest 的 appname（qBittorrent-VueTorrent.fpk），
+          # 发布资产名也是 <appname>-<版本>-<架构>.fpk。以前这里写死 qbittorrent，
+          # appname 改名后会直接判「没有产物」，或在应用中心报
+          # 「安装文件不属于当前应用，请上传包名一致的文件」。
+          APPNAME=$(grep -E '^appname[[:space:]]*=' manifest | head -1 | sed -E 's/.*=[[:space:]]*//' | tr -d ' \r')
+          if [ -z "${APPNAME}" ]; then
+            echo "::error::manifest 缺少 appname，无法确定产物名与发布资产名"
+            exit 1
+          fi
+          echo "APPNAME=${APPNAME}" >> $GITHUB_ENV
+          echo "Package identity (appname): ${APPNAME}"
 
           # 签名：配了 FNPACK_KEY/FNPACK_CRT 就导入开发者证书出签名包；缺任一退回 --nosign
           FNPACK_SIGN_ARGS="--nosign"
@@ -455,21 +497,23 @@ jobs:
           echo "Running fnpack build... (${FNPACK_SIGN_ARGS:-使用开发者证书签名})"
           ./fnpack build ${FNPACK_SIGN_ARGS} .
 
-          if [ ! -f qbittorrent.fpk ]; then
-            echo "ERROR: fnpack did not generate qbittorrent.fpk"
+          FPK_RAW="${APPNAME}.fpk"
+          if [ ! -f "${FPK_RAW}" ]; then
+            echo "::error::fnpack did not generate ${FPK_RAW}（产物名跟随 manifest 的 appname）"
+            ls -la ./*.fpk 2>/dev/null || true
             exit 1
           fi
 
           if [ -z "${FNPACK_SIGN_ARGS}" ]; then
-            if ! tar -tf qbittorrent.fpk | grep -qx 'META-INF/signature.json'; then
+            if ! tar -tf "${FPK_RAW}" | grep -qx 'META-INF/signature.json'; then
               echo "::error::证书已导入，但产物缺少 META-INF/signature.json，签名打包未生效"
               exit 1
             fi
             echo "Signed package verified: META-INF/signature.json present"
           fi
 
-          PACKAGE_NAME="qbittorrent-${APP_VERSION}-${{ matrix.arch }}.fpk"
-          mv qbittorrent.fpk "${PACKAGE_NAME}"
+          PACKAGE_NAME="${APPNAME}-${APP_VERSION}-${{ matrix.arch }}.fpk"
+          mv "${FPK_RAW}" "${PACKAGE_NAME}"
 
           echo "PACKAGE_NAME=${PACKAGE_NAME}" >> $GITHUB_ENV
           echo "Created package: ${PACKAGE_NAME}"

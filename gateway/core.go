@@ -20,7 +20,7 @@ import (
 
 const (
 	// appPrefix 是 fnOS 统一网关为应用分配的外部路径前缀。
-	appPrefix = "/app/qbittorrent"
+	appPrefix = "/app/qBittorrent-VueTorrent"
 
 	updateRepo = "sushazhi/fnos-qbittorrent"
 	updateAPI  = "https://api.github.com"

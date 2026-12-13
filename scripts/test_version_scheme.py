@@ -109,6 +109,52 @@ def main():
     check("changelog 版本条目与 manifest version 一致",
           changelog.startswith("changelog = v%s" % version), changelog[:60])
 
+    # fnpack 会把 manifest 的 changelog 行截断到约 213 字节（实测：写入 988 字节的行，
+    # 包里只剩 213 字节，且断在 &lt 中间）。超了不会报错，只会让用户看到半句话，
+    # 所以这里直接卡住上限，逼着写短。
+    FNPACK_CHANGELOG_LIMIT = 210
+    cl_bytes = len(changelog.encode("utf-8"))
+    check("changelog 不超过 fnpack 的截断上限（%d 字节，当前 %d）"
+          % (FNPACK_CHANGELOG_LIMIT, cl_bytes), cl_bytes <= FNPACK_CHANGELOG_LIMIT,
+          "超出会被 fnpack 静默截断，用户看到半句话")
+
+    # 光有 "vX.Y.Z<br>" 而无条目，应用中心的更新说明就是空白（历史上被误改过一次）：
+    # 要求至少有一条编号条目、且去掉版本前缀后仍有实质内容。
+    body = changelog.split("<br>", 1)[1] if "<br>" in changelog else ""
+    check("changelog 至少有一条编号条目", "<br>1. " in changelog or body.startswith("1. "),
+          changelog[:80])
+    check("changelog 有实质内容（长度 >= 20）", len(body.strip()) >= 20, body[:60])
+
+    # manifest 的包标识与桌面入口必须互相咬合：fnpack 会按 appname 校验入口名前缀，
+    # 入口 ID 上限 32 字符（实测），对不上时打包只会报一句晦涩的错误。
+    appname = ""
+    launch = ""
+    platform = ""
+    for line in text.splitlines():
+        key, _, val = line.partition("=")
+        key, val = key.strip(), val.strip()
+        if key == "appname":
+            appname = val
+        elif key == "desktop_applaunchname":
+            launch = val
+        elif key == "platform":
+            platform = val
+    check("manifest 有 appname: %r" % appname, bool(appname))
+    check("desktop_applaunchname 以 appname 开头: %r" % launch,
+          bool(appname) and launch.startswith(appname + "."))
+    check("manifest 有 platform 行: %r" % platform, bool(platform))
+    ui_config = os.path.join(REPO, "app", "ui", "config")
+    if os.path.isfile(ui_config):
+        import json
+        with open(ui_config, encoding="utf-8") as f:
+            entries = list((json.load(f).get(".url") or {}).keys())
+        check("app/ui/config 有桌面入口", bool(entries), entries)
+        for entry in entries:
+            check("入口 %r 以 appname 开头" % entry,
+                  bool(appname) and entry.startswith(appname))
+            check("入口 %r 长度不超过 fnpack 的 32 字符上限" % entry, len(entry) <= 32,
+                  len(entry))
+
     if FAILED:
         print("\n%d 项失败: %s" % (len(FAILED), ", ".join(FAILED)))
         return 1

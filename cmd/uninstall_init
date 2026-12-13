@@ -1,12 +1,39 @@
 #!/bin/bash
 # cmd/uninstall_init - qBittorrent卸载初始化脚本
 
-APP_NAME="qbittorrent"
+APP_NAME="qBittorrent-VueTorrent"
+OLD_APPNAME="qbittorrent"
+
 echo "正在卸载 qBittorrent..."
 
 # 获取用户选择的数据处理方式
 DATA_ACTION="${wizard_data_action:-keep}"
 echo "用户数据处理方式: $DATA_ACTION"
+
+# 一次性迁移记录（@appshare/<旧包名>/.migrated_to_<新包名>）。
+#
+# 它跨卸载存活（这是它能挡住「反复导入旧状态」的前提），但用户选择「删除数据」
+# 之后，新应用里已经没有任何任务了，这份记录再留着只会让重装后的迁移判定
+# 「已经迁过」而跳过 —— 真机事故：20:31 迁移成功 → 20:39 卸载删数据 →
+# 20:40 / 20:45 两次重装全部 SKIP，用户看到的就是「迁移数据失败、任务列表空」。
+# 所以「删除数据」必须连带把它清掉，让下一次安装重新导入一次。
+remove_migrate_record() {
+    local vol="$1" share
+    vol="${vol%%@appdata/*}"
+    if [ "$vol" = "$1" ]; then
+        vol=""          # 没匹配到 @appdata/ 就交给下面的 glob 兜底
+    fi
+
+    for share in ${vol:+"${vol}@appshare/${OLD_APPNAME}"} /vol*/@appshare/${OLD_APPNAME}; do
+        [ -d "$share" ] || continue
+        [ -f "${share}/.migrated_to_${APP_NAME}" ] || continue
+        if rm -f "${share}/.migrated_to_${APP_NAME}" 2>/dev/null; then
+            echo "已清除一次性迁移记录: ${share}/.migrated_to_${APP_NAME}"
+        else
+            echo "警告：无法清除一次性迁移记录（${share}/.migrated_to_${APP_NAME}）"
+        fi
+    done
+}
 
 # 根据用户选择处理数据目录（var 目录系统会保留，需要手动清理）
 DATA_DIR="${TRIM_PKGVAR:-}"
@@ -21,9 +48,23 @@ if [ "$DATA_ACTION" = "delete" ]; then
         echo "错误：数据目录不合法，拒绝删除操作"
     elif [ ! -d "$DATA_DIR" ]; then
         echo "数据目录不存在，无需删除: $DATA_DIR"
+        remove_migrate_record "$DATA_DIR"
     else
         echo "删除数据目录: $DATA_DIR"
-        rm -rf "${DATA_DIR:?}" 2>/dev/null || echo "警告：无法删除数据目录"
+        # 先直接删；失败再做权限自愈后重试。
+        # 真机出现过「警告：无法删除数据目录」——目录被 ACL / 收紧的模式位挡住，
+        # 属主自己都删不动，结果 @appdata 下留一个空壳，重装时被当成「已有数据目录」。
+        if ! rm -rf "${DATA_DIR:?}" 2>/dev/null; then
+            chmod -R u+rwX "${DATA_DIR:?}" 2>/dev/null || true
+            find "${DATA_DIR:?}" -mindepth 1 -delete 2>/dev/null || true
+            rmdir "${DATA_DIR:?}" 2>/dev/null || true
+            if [ -e "${DATA_DIR:?}" ]; then
+                echo "警告：无法彻底删除数据目录（内容已尽量清理，残留空目录不影响重新安装）"
+            else
+                echo "数据目录已删除: $DATA_DIR"
+            fi
+        fi
+        remove_migrate_record "$DATA_DIR"
     fi
 else
     if [ -n "$DATA_DIR" ] && [ -d "$DATA_DIR" ]; then

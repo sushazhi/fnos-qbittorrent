@@ -1,13 +1,13 @@
 {
     ".url": {
-        "qbittorrent.Application": {
+        "qBittorrent-VueTorrent.App": {
             "title": "qBittorrent",
             "icon": "images/icon_{0}.png",
             "type": "iframe",
             "protocol": "",
-            "gatewaySocket": "qbittorrent.sock",
-            "gatewayPrefix": "/app/qbittorrent",
-            "url": "/app/qbittorrent",
+            "gatewaySocket": "qBittorrent-VueTorrent.sock",
+            "gatewayPrefix": "/app/qBittorrent-VueTorrent",
+            "url": "/app/qBittorrent-VueTorrent",
             "allUsers": true
         }
     }

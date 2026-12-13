@@ -61,8 +61,11 @@ func (c *TrimClient) Call(req string, data any) (json.RawMessage, error) {
 		data = map[string]any{}
 	}
 	payload, err := json.Marshal(map[string]any{
-		"req":     req,
-		"appName": "qbittorrent",
+		"req": req,
+		// appName 必须是 manifest 里的包名：以前写死 "qbittorrent"，包名改成
+		// qBittorrent-VueTorrent 之后系统侧会按「非本机应用」拒绝，语义路径/ACL
+		// 这些增强信息全部静默降级（表现为路径显示不友好、hasACL 永远 true）。
+		"appName": appName,
 		"data":    data,
 	})
 	if err != nil {

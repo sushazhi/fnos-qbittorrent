@@ -10,7 +10,7 @@
   2. 查询 uninstall/info 确认向导字段
   3. 带 wizard_data_action=keep 调用 uninstall/start
   4. 轮询直到卸载完成
-  5. 重装 5.3.0.0
+  5. 重装仓库根目录里最新的 fpk（产物名跟随 manifest 的 appname，不写死）
 """
 import json
 import os
@@ -26,11 +26,36 @@ except ImportError:
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 
+
+def manifest_appname():
+    """读仓库 manifest 的 appname：App Center 的接口按包名寻址（改名后不再写死）。"""
+    try:
+        with open(os.path.join(REPO, "manifest"), "r", encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("appname") and "=" in line:
+                    return line.split("=", 1)[1].strip()
+    except OSError:
+        pass
+    return ""
+
+
+def newest_local_fpk():
+    """仓库根目录里最新的 .fpk（产物名跟随 appname，不再写死旧包名/旧版本）。
+
+    真机脚本只在维护者机器上用，产物名会随 appname 与版本变化，
+    写死文件名必然过期（历史上这里写死的是 qbittorrent-5.3.0.0-arm64.fpk）。
+    """
+    import glob
+    cands = [p for p in glob.glob(os.path.join(REPO, "*.fpk")) if os.path.getsize(p) > 0]
+    return max(cands, key=os.path.getmtime) if cands else ""
+
+
 HOST = os.environ.get("QBT_NAS_HOST", "")
 USER = os.environ.get("QBT_NAS_USER", "")
 PASS = os.environ.get("QBT_NAS_PASS", "")
-FPK = "/vol1/appcenter-downloads/qbittorrent-5.3.0.0-tpk"  # 已解包目录（远端路径）
-LOCAL_FPK = os.path.join(REPO, "qbittorrent-5.3.0.0-arm64.fpk")
+FPK = "/vol1/appcenter-downloads/qbittorrent-5.3.0.0-tpk"  # 历史遗留：已解包目录（当前流程未使用）
+LOCAL_FPK = os.environ.get("QBT_LOCAL_FPK") or newest_local_fpk()
 
 
 def skip(msg):
@@ -103,7 +128,7 @@ def main():
     print("=" * 66)
     print("步骤 2：查询卸载向导信息")
     print("=" * 66)
-    out, err = sh(c, f"curl -s {auth} 'http://127.0.0.1:8666/app-center/v1/uninstall/info?appName=qbittorrent'")
+    out, err = sh(c, f"curl -s {auth} 'http://127.0.0.1:8666/app-center/v1/uninstall/info?appName={manifest_appname()}'")
     print(out[:1200] if out else "(空)")
     if err:
         print("[err]", err[:300])

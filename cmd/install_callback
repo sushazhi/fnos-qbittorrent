@@ -44,7 +44,34 @@ do
 done
 unset _stale_lock
 
+# ---------------------------------------------------------------------------
+# 旧包名数据迁移的兜底调用（qbittorrent -> qBittorrent-VueTorrent）
+#
+# 主入口在 install_init，但安装流程里 install_init 与 install_callback 是两次独立
+# 调用，install_init 失败/未跑到时，这里若直接按「没有配置」创建默认 qBittorrent.conf，
+# 迁移脚本之后就会把新目录判成「已在使用的应用」而永久跳过 —— 用户任务全丢。
+# 因此在动配置之前再调一次，两个入口互为兜底；脚本本身幂等：
+#   - 已迁移过（BT_backup 有种子）    -> 立即跳过
+#   - 只有安装流程生成的默认配置（空壳）-> 继续迁移真实数据
+# ---------------------------------------------------------------------------
+CALLBACK_DIR="$(cd "$(dirname "$0")" && pwd)"
+CALLBACK_MIGRATE="${CALLBACK_DIR}/migrate_from_qbittorrent"
+[ -f "$CALLBACK_MIGRATE" ] || CALLBACK_MIGRATE="/var/apps/qBittorrent-VueTorrent/cmd/migrate_from_qbittorrent"
+if [ -f "$CALLBACK_MIGRATE" ]; then
+    bash "$CALLBACK_MIGRATE" || echo "警告：旧包名数据迁移未完成（旧数据已保留）" > "$TRIM_TEMP_LOGFILE"
+else
+    echo "警告：未找到迁移脚本 $CALLBACK_MIGRATE" > "$TRIM_TEMP_LOGFILE"
+fi
+
 # 设置可执行权限
+# 0666 打包产物（Windows 构建）会把 bin/* 与 cmd/* 都写成无 x 位，这里统一补齐：
+# 网关/MCP 是直接执行的，缺 x 位会让 cmd/main 的 -x 判断跳过代理 → 桌面 Bad Gateway。
+# profile_acl.sh 与本脚本同目录，随包分发；缺失时退化为只处理 nox。
+# shellcheck source=profile_acl.sh
+[ -f "${CALLBACK_DIR}/profile_acl.sh" ] && . "${CALLBACK_DIR}/profile_acl.sh" 2>/dev/null
+if declare -F qbt_ensure_exec_bits > /dev/null 2>&1; then
+    qbt_ensure_exec_bits "$BIN_DIR" "$CALLBACK_DIR"
+fi
 if ! chmod +x "$BIN_DIR/qbittorrent-nox" 2>/dev/null; then
     echo "Warning: Failed to set executable permission on qbittorrent-nox" > "$TRIM_TEMP_LOGFILE"
 fi
@@ -80,6 +107,34 @@ UI_TYPE="${wizard_ui_type:-vuetorrent}"
 
 # 获取下载目录配置
 SAVE_PATH="${wizard_save_path:-/vol1/@appshare/qbittorrent/downloads/}"
+
+# ---------------------------------------------------------------------------
+# 迁移过来的配置：沿用旧配置里的下载目录
+#
+# 从旧包名 qbittorrent 迁移时带过来的是用户长期使用验证过的配置，下载路径是其中的
+# 关键项（老用户经常把下载目录改到别的存储空间/共享目录）。安装向导的默认值只在
+# 「没有旧配置」时才有意义，否则每装一次就把用户改过的路径打回默认值。
+# ---------------------------------------------------------------------------
+MIGRATE_MARK="${DATA_DIR}/.migrated_from_qbittorrent"
+if [ -f "$MIGRATE_MARK" ] && [ -f "$CONFIG_FILE" ]; then
+    # 读取顺序与 cmd/main 一致：先 [BitTorrent] 段内的 Session\DefaultSavePath，
+    # 再回退到历史的 Downloads\SavePath 写法
+    MIGRATED_SAVE_PATH=$(awk '
+        { if ($0 == "[BitTorrent]") { in_bt = 1; next }
+          if ($0 ~ /^\[/) { in_bt = 0 }
+          if (in_bt && match($0, /^[ \t]*Session\\DefaultSavePath=/)) {
+              v = substr($0, RLENGTH + 1); if (v != "" && save == "") save = v
+          } else if (match($0, /^[ \t]*Downloads\\SavePath=/)) {
+              v = substr($0, RLENGTH + 1); if (v != "" && dl == "") dl = v
+          } }
+        END { if (save != "") print save; else if (dl != "") print dl }
+    ' "$CONFIG_FILE" 2>/dev/null | head -1 | tr -d '\r' | sed -E 's/[[:space:]]+$//')
+    if [ -n "$MIGRATED_SAVE_PATH" ] && [ "$MIGRATED_SAVE_PATH" != "$SAVE_PATH" ]; then
+        echo "沿用旧版本配置里的下载目录: ${MIGRATED_SAVE_PATH}（忽略向导值 ${SAVE_PATH}）"
+        SAVE_PATH="$MIGRATED_SAVE_PATH"
+    fi
+fi
+
 if [ ! -d "$SAVE_PATH" ]; then
     echo "Warning: save path not exists, fallback to /vol1/@appshare/qbittorrent/downloads/"
     SAVE_PATH="/vol1/@appshare/qbittorrent/downloads/"
@@ -368,10 +423,10 @@ echo ""
 echo "UI Type: $UI_TYPE"
 if [ "$UI_TYPE" = "native" ]; then
     echo "Mode: Direct access (new tab)"
-    echo "Access: http://<NAS_IP>:5666/app/qbittorrent/"
+    echo "Access: http://<NAS_IP>:5666/app/qBittorrent-VueTorrent/"
 else
     echo "Mode: Gateway (iframe)"
-    echo "Access: /app/qbittorrent"
+    echo "Access: /app/qBittorrent-VueTorrent"
 fi
 echo "Save Path: $SAVE_PATH"
 echo ""

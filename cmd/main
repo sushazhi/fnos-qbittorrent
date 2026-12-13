@@ -13,7 +13,7 @@ PID_FILE="${TRIM_PKGTMP}/${APP_NAME}.pid"
 PROXY_PID_FILE="${TRIM_PKGTMP}/${APP_NAME}-proxy.pid"
 LOG_FILE="${TRIM_PKGVAR}/${APP_NAME}.log"
 
-GATEWAY_SOCK="${TRIM_APPDEST}/qbittorrent.sock"
+GATEWAY_SOCK="${TRIM_APPDEST}/qBittorrent-VueTorrent.sock"
 
 # 统一网关代理：Go 静态二进制（无解释器开销，HTTP 细节由标准库兜底）。
 GATEWAY_BIN=""
@@ -290,6 +290,25 @@ stop_mcp() {
 
 case "$1" in
 start)
+    # 先补可执行位再判断任何 -x：Windows 打包产物是 0666，缺 x 位会让网关/ MCP 被
+    # 静默跳过（页面 Bad Gateway），而这里判断的正是 -x。详见 profile_acl.sh。
+    if declare -F qbt_ensure_exec_bits > /dev/null 2>&1; then
+        qbt_ensure_exec_bits "$BIN_DIR" "$SCRIPT_DIR"
+    fi
+
+    # 旧包名数据迁移：start 也接一次。
+    #
+    # 为什么必须放在这里：迁移原来只挂在 install_init / install_callback / upgrade_init
+    # 上，而「用户把旧数据投放到 @appshare 后再把应用停止→启动」这个最常见的补救动作
+    # 只跑 main start，**不会**触发任何安装/升级钩子 —— 用户按指引操作后数据依然没过来
+    # （真机踩过：投放完成后 start，BT_backup 仍为空、连 .migrate.log 都没生成）。
+    # 脚本本身幂等：新目录已有真实任务会立刻跳过，读不到源也只返回非 0 不写入。
+    MIGRATE_BIN="${SCRIPT_DIR}/migrate_from_qbittorrent"
+    [ -f "$MIGRATE_BIN" ] || MIGRATE_BIN="/var/apps/qBittorrent-VueTorrent/cmd/migrate_from_qbittorrent"
+    if [ -f "$MIGRATE_BIN" ]; then
+        bash "$MIGRATE_BIN" || echo "提示：旧包名数据未迁移（旧数据保留），详见 @appshare/qbittorrent/.migrate.log"
+    fi
+
     if [ -f "$PID_FILE" ]; then
         PID=$(cat "$PID_FILE")
         if ps -p "$PID" > /dev/null 2>&1; then

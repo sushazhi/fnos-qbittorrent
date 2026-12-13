@@ -13,6 +13,30 @@ function qbtApiFetch(url, options) {
   return fetch(url, o);
 }
 
+/**
+ * 网关应用前缀（/app/<appname>）。
+ *
+ * 以前这里的调用点写死了 '/app/qbittorrent'：appname 改名（qBittorrent-VueTorrent）
+ * 之后「检测更新 / 一键更新」的请求全部 404，界面上表现为一直转圈或静默失败。
+ * 现在统一从当前页面地址推出前缀，appname 再改名也不需要动这个文件。
+ * 只有经由统一网关（/app/...）打开时才有代理自有 /api，直接访问 :8080 时不匹配，
+ * 返回空串让请求按原样发出（与改动前的行为一致）。
+ */
+function qbtAppPrefix() {
+  try {
+    var m = /^(\/app\/[^\/]+)/.exec((window.location && window.location.pathname) || '');
+    if (m) return m[1];
+  } catch (e) {
+    /* 取不到就当没有前缀 */
+  }
+  return '';
+}
+
+/** 代理自有 /api 端点的完整 URL（把应用前缀补在 path 前面）。 */
+function qbtApiUrl(path) {
+  return qbtAppPrefix() + path;
+}
+
 
 /**
  * qBittorrent Update Check - 注入到 WebUI 的更新检测脚本
@@ -136,6 +160,8 @@ function qbtApiFetch(url, options) {
   // 版本号形态：x.y.z 或 x.y.z-N（N 为打包修订号）。与 fnOS 应用中心保持一致：
   // 点分段按数值比较（缺位补 0），点分段全部相同后再比 -N（N 默认 0）。
   // 所以 5.3.1-2 > 5.3.1-1、5.3.1-10 > 5.3.1-9；而 5.3.1-9 < 5.3.1.1（四段历史版本点分段更大）。
+  // 历史四段 5.3.1.0 的第 4 段是 0，补零后等价于 5.3.1-0，不会挡住 5.3.1-N 的更新，
+  // 不需要额外的归一化处理（真正看不到更新的是已经装在用户机器上的旧包，见 README）。
   function parseVersion(v) {
     v = String(v || '').trim();
     var rev = 0;
@@ -165,13 +191,25 @@ function qbtApiFetch(url, options) {
     return 0;
   }
 
+  // 资产必须属于本应用：资产名是 <appname>-<版本>-<架构>.fpk，appname 从网关前缀
+  // （/app/<appname>）推导，改名后不用改这里；同时排除其他应用/调试包的同后缀资产
+  // （装错包比不更新更糟，口径与 gateway/update.go 的 fpkAssetMatches 一致）。
+  function appNameFromPrefix() {
+    var p = qbtAppPrefix();
+    var i = p.lastIndexOf('/');
+    return i >= 0 ? p.slice(i + 1) : '';
+  }
+
   function findMatchingAsset(assets, arch) {
     if (!assets || !assets.length) return null;
-    const archSuffix = '-' + arch + '.fpk';
+    const archSuffix = ('-' + arch + '.fpk').toLowerCase();
+    const prefix = (appNameFromPrefix() || '').toLowerCase();
     for (var i = 0; i < assets.length; i++) {
-      if (assets[i].name && assets[i].name.indexOf(archSuffix) !== -1) {
-        return assets[i];
-      }
+      var name = assets[i] && assets[i].name;
+      if (!name) continue;
+      var lower = String(name).toLowerCase();
+      if (prefix && lower.indexOf(prefix + '-') !== 0) continue;
+      if (lower.slice(-archSuffix.length) === archSuffix) return assets[i];
     }
     return null;
   }
@@ -506,7 +544,7 @@ function qbtApiFetch(url, options) {
       btn.textContent = '更新中...';
       progressDiv.style.display = 'block';
       try {
-        const res = await qbtApiFetch('/app/qbittorrent/api/update/install', {method: 'POST'});
+        const res = await qbtApiFetch(qbtApiUrl('/api/update/install'), {method: 'POST'});
         const data = await res.json();
         if (!data.success) {
           progressText.textContent = data.error || '启动更新失败';
@@ -523,7 +561,7 @@ function qbtApiFetch(url, options) {
       // 轮询进度
       const poll = setInterval(async function() {
         try {
-          const r = await qbtApiFetch('/app/qbittorrent/api/update/status');
+          const r = await qbtApiFetch(qbtApiUrl('/api/update/status'));
           const s = await r.json();
           if (s.updating || s.progress > 0) {
             progressFill.style.width = s.progress + '%';
@@ -589,7 +627,7 @@ function qbtApiFetch(url, options) {
     var result = null;
 
     try {
-      const resp = await qbtApiFetch('/app/qbittorrent/api/update/check', {
+      const resp = await qbtApiFetch(qbtApiUrl('/api/update/check'), {
         cache: 'no-store'
       });
       if (resp.ok) {

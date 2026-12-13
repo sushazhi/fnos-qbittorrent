@@ -2,7 +2,7 @@
 
 **功能强大的BitTorrent下载工具**，飞牛NAS版，接入统一网关。
 
-![qBittorrent](https://img.shields.io/badge/qBittorrent-5.3.1--1-blue?style=flat-square&logo=qbittorrent)
+![qBittorrent](https://img.shields.io/badge/qBittorrent-5.3.1--2-blue?style=flat-square&logo=qbittorrent)
 ![VueTorrent](https://img.shields.io/badge/VueTorrent-2.38.0-purple?style=flat-square&logo=vue.js)
 ![Platform](https://img.shields.io/badge/Platform-fnOS_1.2.0401+-green?style=flat-square&logo=nas)
 ![MCP](https://img.shields.io/badge/MCP-%E2%9C%93%20AI%E6%8E%A5%E5%85%A5-8A2BE2?style=flat-square)
@@ -22,7 +22,7 @@
 | 🔍 **搜索引擎** | 内置多引擎搜索，聚合结果 |
 | ⚡ **速度控制** | 灵活的速度限制和队列管理 |
 | 📁 **文件管理** | 顺序下载、选择性下载、文件优先级 |
-| 📂 **目录选择** | VueTorrent 与原生 WebUI 的目录/文件路径输入框一键调用 fnOS 文件夹选择器（含语义路径提示） |
+| 📂 **目录选择** | VueTorrent（飞牛桌面窗口）里的目录/文件路径输入框一键调用 fnOS 文件夹选择器（含语义路径提示）；原生 WebUI 不提供该按钮，直接手输路径 |
 | 🛡️ **IP过滤** | 支持IP过滤列表和加密协议 |
 | 🔔 **更新检测** | 自动检测GitHub最新版本，VueTorrent与原生WebUI均支持，按架构匹配 |
 | 🔄 **动态端口** | WebUI改端口后代理自动跟随，无需重启 |
@@ -43,18 +43,18 @@ VueTorrent 为默认WebUI，如需切换至原生WebUI请在 qBittorrent 设置�
 
 ### 📂 fnOS 文件夹选择器
 
-网关注入层给两个 WebUI 的目录/文件输入框都加了一个文件夹按钮，点它直接打开 fnOS 宿主的文件夹选择器，选完自动回填：
+网关注入层给 **VueTorrent** 的目录/文件输入框加了文件夹按钮，点它直接打开 fnOS 宿主的文件夹选择器，选完自动回填：
 
 | 位置 | 覆盖字段 |
 |------|----------|
 | VueTorrent | 设置 → 下载（默认保存路径、未完成路径、复制 .torrent 到、已完成复制到、监视文件夹）、添加种子（保存路径、下载路径）、移动种子（设置位置）、类别、RSS 规则、创建种子 |
-| 原生 WebUI | 选项 → 下载/日志（默认保存路径、临时路径、种子备份目录 ×2、日志路径、监视文件夹）、添加种子（保存位置、未完成路径）、设置位置、创建种子源目录，以及 SSL 证书/密钥等 `.pathFile` 文件字段 |
 
-- 在 fnOS 桌面 iframe 里：直接调用宿主 JS SDK，选择器原地弹出。
-- 在新标签页里（原生 WebUI 默认）：走 fnOS 授权路由，弹出一个授权窗口，完成后自动回填，不会打断当前页面。
+- 在 fnOS 桌面 iframe 里：直接调用宿主 JS SDK，选择器原地弹出；宿主方法不可用时回退到授权窗口。
 - 选择时会自动把该目录授权给应用用户，因此 qBittorrent 进程随后可以正常写入；提示条会用 fnOS 文件管理器的显示名（如 `存储空间1/admin 的文件/下载`）回显。
 - 明确排除 **选项 → WebUI → 静态文件位置**（改到别处会让 VueTorrent 直接 404）。
 - 只允许在**经由统一网关**打开的页面使用；直接用 `http://<NAS_IP>:8080` 访问时没有该按钮。
+
+**原生 WebUI 没有这个按钮**。它是独立标签页，拿不到宿主桥；平台的 `pickUserFile` 在应用已有授权目录时会直接把已授权目录返回（官方文档原话），换不动目录；按路径申请授权实测回「参数错误」。所以原生页面的路径框保持原样，直接手输绝对路径即可（例如 `/vol1/1000/scripts`），需要新目录授权请到 系统设置 → 应用 → qBittorrent → 访问权限 添加。
 
 详见 [docs/folder-picker.md](docs/folder-picker.md)。
 
@@ -63,7 +63,7 @@ VueTorrent 为默认WebUI，如需切换至原生WebUI请在 qBittorrent 设置�
 ## 🏗️ 网关架构
 
 ```
-用户浏览器 → fnOS网关(5666) → qbittorrent.sock → Go反向代理 → 127.0.0.1:8080 → qbittorrent-nox
+用户浏览器 → fnOS网关(5666) → qBittorrent-VueTorrent.sock → Go反向代理 → 127.0.0.1:8080 → qbittorrent-nox
 ```
 
 代理与 MCP 服务全部由 Go 实现（`gateway/`，纯静态二进制，**运行时不需要 Python**），
@@ -71,7 +71,7 @@ VueTorrent 为默认WebUI，如需切换至原生WebUI请在 qBittorrent 设置�
 口令哈希与端口探测由网关二进制的 `password-hash` / `probe-port` 子命令承担。
 
 代理功能：
-- 自动剥离 `/app/qbittorrent` 路径前缀
+- 自动剥离 `/app/qBittorrent-VueTorrent` 路径前缀
 - `LocalHostAuth=false` + 代理从127.0.0.1转发 → 自动跳过WebUI登录
 - 拦截 `fetch`/`XMLHttpRequest`/`WebSocket` 中的绝对路径请求
 - 重写HTML中的 `src`/`href`/`action` 绝对路径
@@ -80,7 +80,7 @@ VueTorrent 为默认WebUI，如需切换至原生WebUI请在 qBittorrent 设置�
 - 动态读取配置文件端口，WebUI改端口后自动生效
 - 静态资源按字节数上限做 LRU 缓存（内容哈希资源改写为 immutable 长缓存）
 - 统一更新检测脚本注入（`update-check.js`），VueTorrent（构建注入）与原生WebUI（网关注入）共用
-- 目录选择器注入（`picker.js`）：给两个 WebUI 的路径输入框挂 fnOS 文件夹选择器按钮，并托管独立标签页的授权回调页（`__qb-pick-callback.html`）
+- 目录选择器注入（`picker.js`）：只给 VueTorrent 的路径输入框挂 fnOS 文件夹选择器按钮（原生 WebUI 不注入按钮），并托管授权回调页（`__qb-pick-callback.html`）
 
 ---
 
@@ -92,13 +92,13 @@ VueTorrent 为默认WebUI，如需切换至原生WebUI请在 qBittorrent 设置�
 
 1. 打开 **应用中心** → 左下角 **手动安装**
 2. 选择对应架构的fpk文件：
-   - x86设备：`qbittorrent-5.3.1-1-amd64.fpk`
-   - ARM设备：`qbittorrent-5.3.1-1-arm64.fpk`
+   - x86设备：`qBittorrent-VueTorrent-5.3.1-2-amd64.fpk`
+   - ARM设备：`qBittorrent-VueTorrent-5.3.1-2-arm64.fpk`
 
 或命令行：
 
 ```bash
-appcenter-cli install-local qbittorrent-5.3.1-1-arm64.fpk
+appcenter-cli install-local qBittorrent-VueTorrent-5.3.1-2-arm64.fpk
 ```
 
 ---
@@ -126,6 +126,7 @@ python build.py --force
 | `--version, -v` | 打包版本号（覆盖 manifest） | 读取 manifest |
 | `--arch, -a` | 目标架构 `arm64` / `amd64` | `arm64` |
 | `--force, -f` | 强制重新下载所有依赖 | 关闭 |
+| `--cert` / `--key` | 开发者证书/私钥路径；给出时先 `fnpack cert import` 再打包 | 省略则沿用本机已导入的证书 |
 
 **构建特性**：
 - **跨平台**：一份脚本在 Windows / Linux / macOS 通用，自动检测平台并选择对应的官方 `fnpack` 构建工具（`windows-amd64` / `linux-amd64` / `linux-arm` / `darwin-amd64` / `darwin-arm64`）；默认 **fnpack 1.3.4**（可用 `FNPACK_VERSION` 回退旧版本）
@@ -135,7 +136,7 @@ python build.py --force
 - 自动获取对应版本的qBittorrent-nox和VueTorrent
 - 智能代理策略：直连优先、加速源兜底。先直连 `github.com`，用 15 秒短超时（`DIRECT_PROBE_TIMEOUT`）探测连接与首包；探测失败才按 `gh-proxy.com` → `v4.gh-proxy.org` → `ghfast.top` → `ghproxy.imciel.com` 顺序切换。直连可用时享满速，被墙时最多只损失一次探测的时间
 - 统一更新检测脚本（`app/ui/update-check.js`），同时服务于VueTorrent与原生WebUI
-- 构建产物输出到项目根目录：`qbittorrent-<版本>-<架构>.fpk`
+- 构建产物输出到项目根目录：`qBittorrent-VueTorrent-<版本>-<架构>.fpk`
 
 ### 🧪 本地回归测试
 
@@ -156,6 +157,7 @@ python scripts/test_config_key_forms.py
 python scripts/test_profile_acl.py
 python scripts/test_version_scheme.py
 python scripts/test_vuetorrent_sync.py
+python scripts/test_migrate_from_legacy.py    # 包名改名的旧数据迁移（需要 bash）
 ```
 
 > 其余 `scripts/test_*.py` / `verify_*.py` 需要真机或 NAS 凭据（`QBT_NAS_HOST` / `QBT_NAS_USER` / `QBT_NAS_PASS`），不在 CI 中运行；目录选择器的前端回归 `scripts/test_picker_js.mjs` 需要本地安装 jsdom（缺省时打印 skip 并返回 0）。
@@ -170,12 +172,141 @@ python scripts/test_vuetorrent_sync.py
 
 ---
 
+## 🏷️ 包名变更与旧数据继承（历史兼容）
+
+应用包标识（`manifest` 的 `appname`）已从 `qbittorrent` 改为 `qBittorrent-VueTorrent`。
+fnOS 按包标识区分应用，**新包对它来说是一个全新应用**，不会自动继承旧包的目录，
+所以安装包里带了一段迁移逻辑，在安装的第一步把老用户的数据接过来：
+
+| 位置 | 旧包（`appname=qbittorrent`） | 新包（`appname=qBittorrent-VueTorrent`） | 处理方式 |
+|------|------|------|------|
+| 应用私有数据 | `@appdata/qbittorrent` | `@appdata/qBittorrent-VueTorrent` | **安装时自动复制**，旧目录原样保留不删 |
+| 下载文件 | `@appshare/qbittorrent` | 仍指向 `@appshare/qbittorrent` | **原地不动**（种子里记的是绝对路径，搬动会打断做种） |
+| 网关访问路径 | `/app/qbittorrent` | `/app/qBittorrent-VueTorrent` | 旧入口随旧包一起消失，桌面图标自动指向新路径 |
+
+> 📦 **版本号**：最近已发布的 tag 是 `v5.3.1-1`（旧包名），本包为 `5.3.1-2`。tag `v5.3.1-1` 属于
+> 旧包名的发布，同一个 tag 不能复用（Release 资产也还挂在那个 tag 上）；新包作为「新应用」
+> 首发，沿用同一上游版本线、只递增打包修订号，与仓库既有发版规则一致。安装包文件名也随之
+> 变成 `qBittorrent-VueTorrent-<版本>-<架构>.fpk`（fnOS 应用中心按包名匹配上传文件）。
+
+迁移的是 profile 里的用户数据：`qBittorrent.conf`（WebUI 端口、凭证、保存路径等）、
+`mcp.conf`、`qBittorrent/data/BT_backup`（种子与 fastresume）、GeoDB 等；
+**不带**旧实例的运行时状态（`.locks`、`config/lockfile`），否则新包会误判「已有实例在跑」
+或「另一个升级进程在运行」。
+
+迁移有两个数据源，按优先级自动选：
+
+1. 旧包的活动数据目录 `@appdata/qbittorrent`（旧包还装着、且当前用户读得到时的常见情况）；
+2. **用户手工投放到 `@appshare/qbittorrent/` 的快照** —— 免 root、免终端，长期有效的兜底通道。
+
+### ⚠️ 为什么需要第 2 条：fnOS 的跨应用用户隔离
+
+包名一改，fnOS 就把新旧包当成**两个应用、以不同 uid 运行**（实测：旧包 `qbittorrent`
+= uid 989，新包 = uid 979）。而 `@appdata/<包名>` 是 posix ACL，`other=0`，named user
+里只有旧包自己的 uid —— **新包进程根本读不到旧目录**。这不是脚本能绕过的：
+
+| 位置 | ACL 类型 | 新应用用户（979）能读吗 |
+|---|---|---|
+| `@appdata/qbittorrent` | posix，`other=0`，named user 仅 981/989 | ❌ 不能 |
+| `@appshare/qbittorrent` | trimacl，`perm=10191` 里**含 979** | ✅ 能 |
+
+`@appshare/qbittorrent` 之所以对新应用可读，是因为 [`config/resource`](config/resource)
+的 `data-share` 声明了这个共享目录，fnOS 会把新应用用户一并授权进去；而且它**不随卸载消失**。
+所以它既是数据来源，也是唯一长期可靠的投放点。
+
+> 早期版本在「读不到」时把 `ls` 的失败当成「目录为空」，静默 `exit 0` —— 用户装完只看到
+> 空任务列表、日志里连一句警告都没有（真机 `.migrate.log` 只有 `START` + `SKIP no-legacy-source`
+> 两行，216 字节）。现在改为 `probe_source()` 显式区分「读不到」与「真的为空」，
+> 读不到时**返回非 0 并把下面的操作步骤打进安装日志**。
+
+### 用户侧操作（不需要 root、不需要终端）
+
+旧数据没能自动迁移时，在 fnOS 里点几下即可：
+
+1. 打开 **文件管理**，进入共享目录 `@appshare/qbittorrent`
+2. 把旧应用的 profile 目录（`qBittorrent/`，含 `config/` 与 `data/BT_backup/`）整个复制进去，
+   放到 `.legacy-import/qBittorrent/`（也可用 `manual-backup/` 或 `.migrate-previous/`）
+3. 回 **应用中心**把 qBittorrent 停止再启动 —— 安装/启动钩子会自动完成迁移
+
+脚本按 `.legacy-import` → `manual-backup` → `.migrate-previous` → `.data_backup` → 共享根目录
+的顺序查找含 `qBittorrent/` 子目录的快照。**不要投放到 `.data_backup`**：那是本应用升级流程
+自己的备份目录，升级时会被 `rm -rf` 清空（只剩历史兼容用的读取顺序，不再建议使用）。
+旧 profile 若在文件管理器里看不到，先在旧应用里（系统设置 → 应用 → qBittorrent → 允许访问的
+文件夹）授权该目录即可。
+
+安全边界（全部锁在 `scripts/test_migrate_from_legacy.py` 里）：
+
+- **幂等**：新目录已有真实任务（`BT_backup` 非空）就跳过，覆盖安装不会冲掉用户数据；
+- **空壳也迁移**：新目录只有安装流程生成的默认配置时仍继续迁移，否则「先装新包、再补救」就永久没机会；
+- **删数据后重装还能迁回来**：迁移成功会在 `@appshare/qbittorrent/.migrated_to_qBittorrent-VueTorrent`
+  留一份记录（谁/何时/从哪/搬了多少项），卸载时若用户选择「删除数据」会连同这份记录一起清掉；
+  即使记录残留，只要新目录里没有下载任务，迁移也照常导入 —— 绝不把「重装」变成空任务列表
+  （真机事故：20:31 迁移成功 → 20:39 卸载删数据 → 20:40 / 20:45 两次重装全被判「已迁移过」而跳过）；
+- **旧数据只读**：整个过程只读旧目录/快照，迁移失败/跳过时一个字节都不动；
+- **读不到必须报错**：`probe_source()` 把「权限不足」与「目录为空」分开，前者返回非 0
+  并打印上面的操作步骤，绝不静默跳过；
+- **下载目录沿用**：迁移带来的是老用户长期使用验证过的配置，`install_callback` 不会用安装向导的
+  默认值把用户改过的保存路径冲掉。
+
+> ⚠️ **历史四段版本 `5.3.1.0` 的存量设备看不到 `5.3.1-2`**，这不是本项目新代码的问题：
+> 那批设备跑的是**旧包里的**比较器（`v5.3.1.0` 的 `compareVersions()` 只比到较短的一侧，
+> 四段对三段直接判「更旧」，还会把 `5.3.1-2` 解析成 `5.3.1`），代码不在本仓库可改范围。
+>
+> 新代码里**不需要「版本归一化」**：第 4 段为 `0` 的四段版本补零后等价于 `5.3.1-0`，
+> 本来就不会挡住 `5.3.1-N`（`TestCompareVersion` 里有这几行），而 `5.3.1.1` 这类真正更高的
+> 历史版本按点分规则保持更高，也不该给它降级。
+>
+> 要覆盖那批设备只有两条路：① 发一个四段版本（旧比较器按「段数更多」判为更新）——fnpack
+> 1.3.x 拒收四段，只能打包后回写，**产物必须未签名**，不能上架；② 让用户手动安装一次
+> （推荐：包名也变了，本来就要手动装一次）。fnOS 应用中心自身的升级判定同样不受本仓库
+> 控制，要它也认只能发第三段更高的版本（如 `5.3.2-1`）。
+
+排查与手工操作：
+
+```bash
+# 迁移到底跑没跑、跑到哪一步（运行记录在共享目录，卸载删数据后依然能查）
+cat /vol1/@appshare/qbittorrent/.migrate.log
+cat /vol1/@appshare/qbittorrent/.migrated_to_qBittorrent-VueTorrent
+cat /var/apps/qBittorrent-VueTorrent/var/.migrated_from_qbittorrent
+
+# 手工重跑（--force 忽略「已迁移」判定与迁移记录）
+bash /var/apps/qBittorrent-VueTorrent/cmd/migrate_from_qbittorrent --force
+```
+
+> ⏳ **退役条件（与上游版本绑定）**：`cmd/migrate_from_qbittorrent` 里的
+> `MIGRATE_UNTIL_UPSTREAM` 写的是 `5.3.2`。语义是「**上游发布 5.3.1 之后的第二个版本时退役**」：
+> 当前上游版本线是 `5.3.1`，按 `x.y.z` 节奏第一个是 `5.3.2`、第二个是 `5.3.3`；
+> 脚本按「上游 > 截止版本 即退役」判定，所以
+> `5.3.1` / `5.3.2`（含 `-N`）仍生效，`5.3.3` / `5.3.10` / `5.4.0` 起自动退役
+> （上游若跳过 `5.3.2` 直接发 `5.4.0`，属更保守的提前退役）。
+
+**退役清单（一次做完，缺一项就会出现「代码删了、文档还在」）**：
+
+| # | 位置 | 动作 |
+|---|---|---|
+| 1 | `cmd/migrate_from_qbittorrent` | 删除整个脚本 |
+| 2 | `cmd/install_init` 的 `[1] 旧包名数据迁移` 段、`cmd/install_callback` 的兜底调用段 | 删除调用（含注释） |
+| 3 | `cmd/upgrade_init` 的迁移段（含「必须在备份之前」的注释） | 删除调用 |
+| 4 | `scripts/test_migrate_from_legacy.py`、`.github/workflows/build-and-release.yml` 测试清单里的那一行 | 删除 |
+| 5 | **README（本节）** | 删除「退役条件」与「退役清单」两块 |
+| 6 | **README（「🏷️ 包名变更与旧数据继承」）** | 删除「迁移的是 profile 里的用户数据…」「迁移有两个数据源…」「为什么需要第 2 条」「用户侧操作」「安全边界（…）」各段与「排查与手工操作」代码块；**保留**旧/新目录对照表与版本号说明（供历史排查） |
+| 7 | **README（「历史四段版本 `5.3.1.0`」提示）** | 删除该引用块 |
+| 8 | **README（「🧪 本地回归测试」）** | 删除 `python scripts/test_migrate_from_legacy.py` 一行 |
+| 9 | **README（「📁 项目结构」）** | 删除 `cmd/` 下的 `migrate_from_qbittorrent` 一行 |
+
+> 这条线是**被 CI 强制**的：`scripts/test_migrate_from_legacy.py` 会核对 manifest 的上游版本
+> 与脚本里的截止常量 —— 上游升到 `5.3.3` 之后还留着迁移脚本，测试直接失败并打印上面这份
+> 清单，不会出现「忘了删、带着过期兼容代码发版」。
+> 脚本自己在安装/升级时越过截止线也会打印退役提醒并跳过，不会静默继续。
+
+---
+
 ## 💻 默认配置
 
 | 项目 | 默认值 |
 |------|--------|
 | 系统版本 | fnOS v1.2.0401+ |
-| 访问地址 | `http://<NAS_IP>:5666/app/qbittorrent/` |
+| 访问地址 | `http://<NAS_IP>:5666/app/qBittorrent-VueTorrent/` |
 | WebUI 监听地址 | `0.0.0.0`（所有 **IPv4** 接口） |
 | WebUI 端口 | `8080` |
 | LocalHostAuth | `false`（允许从非本机发起认证） |
@@ -361,7 +492,8 @@ qBittorrent WebUI API 有 100+ 端点，除上述专属工具外，`qb_api_reque
 - fnOS 应用中心按**数值**比较修订号：`5.3.1-2 > 5.3.1-1`、`5.3.1-10 > 5.3.1-9` 都成立（不是字符串比较）。
 - `-N` 只压得过同一版本线内的包，压不过已安装的同前缀四段版本（`5.3.1-99 < 5.3.1.1`）；历史上发布过四段的版本线，只能靠抬高前三段越过。
 - 不再使用四段 `x.y.z.N`：fnpack 1.3.x 会直接拒绝该形态，无法签名打包；`-N` 是 fnpack 原生接受的形态。
-- 发版前可在真机预检升级判定：`fnos-cli app install-fpk qbittorrent-5.3.1-1-arm64.fpk --volume-id <id> --dry-run --yes`，确认输出里 `canUpgrade` 为 true。
+- **产物名与发布资产名跟随 appname**：`<appname>-<版本>-<架构>.fpk`（当前即 `qBittorrent-VueTorrent-<版本>-<架构>.fpk`）。fnOS 应用中心按包名匹配上传的文件、网关的应用内更新也按 appname 匹配 release 资产，`build.py`、CI 与 `gateway/update.go` 都从 `manifest` 的 appname 推导，**不要在任何一处写死包名**。
+- 发版前可在真机预检升级判定：`fnos-cli app install-fpk qBittorrent-VueTorrent-5.3.1-2-arm64.fpk --volume-id <id> --dry-run --yes`，确认输出里 `canUpgrade` 为 true。
 - 网关（`gateway/update.go`）与前端（`app/ui/update-check.js`）的版本比较按同一规则实现，应用内「发现新版本」与 fnOS 应用中心的判定一致。
 
 ---
@@ -401,6 +533,7 @@ fnos-qbittorrent/
 │   ├── main                       # 启动/停止/重启/状态
 │   ├── install_* / upgrade_*      # 安装校验、升级备份与恢复
 │   ├── config_* / uninstall_*     # 配置读写、卸载清理
+│   ├── migrate_from_qbittorrent   # 旧包名（appname=qbittorrent）数据迁移，见「包名变更」一节（临时，到期退役）
 │   ├── profile_acl.sh             # 权限/锁自愈
 │   └── upgrade_lock.sh            # 升级锁
 ├── config/
