@@ -632,48 +632,6 @@ def prepare_exec_permissions(build_dir):
     log(f"  补可执行位: {count} 个文件", "gray")
 
 
-def inject_version(vue_index_html, version, arch):
-    """向 VueTorrent index.html 注入更新检查脚本。"""
-    if not os.path.exists(vue_index_html):
-        log("  Warning: VueTorrent index.html not found", "yellow")
-        return
-    with open(vue_index_html, "r", encoding="utf-8") as f:
-        content = f.read()
-
-    import re
-    if re.search(r"window\.QBITTORRENT_APP_VERSION\s*=\s*'[^']*'", content):
-        content = re.sub(
-            r"window\.QBITTORRENT_APP_VERSION\s*=\s*'[^']*'",
-            f"window.QBITTORRENT_APP_VERSION = '{version}'",
-            content,
-        )
-        if re.search(r"window\.QBITTORRENT_APP_ARCH\s*=\s*'[^']*'", content):
-            content = re.sub(
-                r"window\.QBITTORRENT_APP_ARCH\s*=\s*'[^']*'",
-                f"window.QBITTORRENT_APP_ARCH = '{arch}'",
-                content,
-            )
-        else:
-            content = content.replace(
-                f"window.QBITTORRENT_APP_VERSION = '{version}'",
-                f"window.QBITTORRENT_APP_VERSION = '{version}'\n        window.QBITTORRENT_APP_ARCH = '{arch}'",
-                1,
-            )
-    elif "</body>" in content:
-        inject = (
-            f"    <script>\n"
-            f"        window.QBITTORRENT_APP_VERSION = '{version}';\n"
-            f"        window.QBITTORRENT_APP_ARCH = '{arch}';\n"
-            f"    </script>\n"
-            f"    <script src=\"update-check.js\"></script>\n"
-        )
-        content = content.replace("</body>", inject + "</body>", 1)
-
-    with open(vue_index_html, "w", encoding="utf-8") as f:
-        f.write(content)
-    log(f"  Update check version/arch updated to {version}/{arch}", "green")
-
-
 def build_go_binaries(arch, build_dir):
     """为 fpk 交叉编译两个 Go 二进制（网关代理 + MCP 服务）。
 
@@ -1168,17 +1126,6 @@ def main():
                        kind="text"):
             log("  Warning: 未能下载 VueTorrent LICENSE，fpk 内可能缺少 MIT 声明", "yellow")
         log("  VueTorrent ready", "green")
-
-    # 复制 update-check.js
-    uc_src = os.path.join(PROJECT_DIR, "app", "ui", "update-check.js")
-    if os.path.exists(uc_src):
-        shutil.copy2(uc_src, os.path.join(BUILD_DIR, "app", "ui", "vuetorrent", "public", "update-check.js"))
-        shutil.copy2(uc_src, os.path.join(BUILD_DIR, "app", "ui", "update-check.js"))
-        log("  update-check.js copied", "green")
-
-    # [4.5/5] 注入版本信息
-    log("[4.5/5] Injecting update check into WebUIs...", "yellow")
-    inject_version(os.path.join(BUILD_DIR, "app", "ui", "vuetorrent", "public", "index.html"), app_version, arch)
 
     # [5/5] 构建 fpk
     log("[5/5] Building package...", "yellow")

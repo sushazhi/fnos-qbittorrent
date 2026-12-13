@@ -320,46 +320,6 @@ jobs:
           echo "Fetching VueTorrent LICENSE (MIT)..."
           wget -q "$VUE_LICENSE_URL" -O app/ui/vuetorrent/LICENSE || echo "WARNING: failed to fetch VueTorrent LICENSE (MIT notice may be missing in package)"
 
-      - name: Inject update check into VueTorrent WebUI
-        run: |
-          if [ -f app/ui/update-check.js ]; then
-            cp app/ui/update-check.js app/ui/vuetorrent/public/
-            echo "update-check.js copied to VueTorrent"
-          else
-            echo "ERROR: update-check.js not found"
-            exit 1
-          fi
-
-          VUE_INDEX="app/ui/vuetorrent/public/index.html"
-          ARCH="${{ matrix.arch }}"
-          if [ -f "$VUE_INDEX" ]; then
-            if grep -q "QBITTORRENT_APP_VERSION" "$VUE_INDEX"; then
-              sed -i "s/window\.QBITTORRENT_APP_VERSION = '[^']*'/window.QBITTORRENT_APP_VERSION = '$APP_VERSION'/g" "$VUE_INDEX"
-              if grep -q "QBITTORRENT_APP_ARCH" "$VUE_INDEX"; then
-                sed -i "s/window\.QBITTORRENT_APP_ARCH = '[^']*'/window.QBITTORRENT_APP_ARCH = '$ARCH'/g" "$VUE_INDEX"
-              else
-                sed -i "/window\.QBITTORRENT_APP_VERSION = '[^']*'/a\\          window.QBITTORRENT_APP_ARCH = '$ARCH'" "$VUE_INDEX"
-              fi
-              echo "Update check version/arch updated to $APP_VERSION/$ARCH"
-            else
-              awk -v ver="$APP_VERSION" -v arch="$ARCH" '
-                /<\/body>/ {
-                  print "      <script>"
-                  print "          window.QBITTORRENT_APP_VERSION = '\''" ver "'\'';"
-                  print "          window.QBITTORRENT_APP_ARCH = '\''" arch "'\'';"
-                  print "      </script>"
-                  print "      <script src=\"update-check.js\"></script>"
-                  print ""
-                }
-                { print }
-              ' "$VUE_INDEX" > "$VUE_INDEX.tmp" && mv "$VUE_INDEX.tmp" "$VUE_INDEX"
-              echo "Update check injected into VueTorrent ($APP_VERSION/$ARCH)"
-            fi
-          else
-            echo "ERROR: VueTorrent index.html not found"
-            exit 1
-          fi
-
       - name: Prepare app structure
         run: |
           if [ ! -f qbittorrent-nox ]; then

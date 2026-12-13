@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path"
 	"sync"
 	"time"
 )
@@ -22,12 +23,8 @@ const (
 	// appPrefix 是 fnOS 统一网关为应用分配的外部路径前缀。
 	appPrefix = "/app/qBittorrent-VueTorrent"
 
-	updateRepo = "sushazhi/fnos-qbittorrent"
-	updateAPI  = "https://api.github.com"
-
 	// maxBodyBytes 与 Python 版保持一致：JSON / 表单 / .torrent 上传都远小于此值。
 	maxBodyBytes = 64 << 20
-	fpkMaxSize   = 100 << 20
 
 	// longCacheValue 用于 /assets/ 下内容哈希命名的静态资源（文件名变即内容变）。
 	longCacheValue = "public, max-age=31536000, immutable"
@@ -40,18 +37,8 @@ const (
 	trimSocketPath = "/var/run/trim_open_gateway_apiscope.socket"
 )
 
-var (
-	// 更新包加速源：直连优先，失败后按顺序回退（与 Python 版一致）。
-	updateMirrors = []string{
-		"https://gh-proxy.com/",
-		"https://v4.gh-proxy.org/",
-		"https://ghfast.top/",
-		"https://ghproxy.imciel.com/",
-	}
-
-	directProbeTimeout   = 15 * time.Second
-	totalDownloadTimeout = 120 * time.Second
-)
+// appName 是 manifest 的包标识，从统一网关路径前缀推导，避免重复维护。
+var appName = path.Base(appPrefix)
 
 // Gateway 聚合代理进程的全部运行期状态。
 //
@@ -84,14 +71,12 @@ type Gateway struct {
 	// 代理自有 /api 端点的调用凭证，每次进程启动随机生成并随页面下发。
 	apiToken string
 
-	updater *Updater
-	mcp     *MCPSupervisor
-	trim    *TrimClient
+	mcp  *MCPSupervisor
+	trim *TrimClient
 
 	// 注入脚本缓存：首次请求时构建，之后只读。
 	injectMu sync.Mutex
 	injectJS []byte
-	updateJS string
 
 	// 系统语言：环境变量优先，其次 fnOS 开放 API（只查一次，含失败结果）。
 	sysLangMu   sync.Mutex
@@ -113,7 +98,6 @@ func newGateway(sockPath, targetHost string, port int, configPath string) *Gatew
 		apiToken:   newAPIToken(),
 	}
 	gw.trim = newTrimClient()
-	gw.updater = newUpdater(gw)
 	gw.mcp = newMCPSupervisor(gw)
 	return gw
 }

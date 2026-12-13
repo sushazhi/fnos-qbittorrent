@@ -1,7 +1,6 @@
 package main
 
 import (
-	"archive/tar"
 	"bufio"
 	"bytes"
 	"compress/gzip"
@@ -208,12 +207,10 @@ func TestInjectScriptRendering(t *testing.T) {
 	if !strings.Contains(script, `border-radius:50%`) && !strings.Contains(script, "50%") {
 		t.Fatalf("expected CSS 50%% to render as 50%%")
 	}
-	if strings.Contains(script, "/* __QB_UPDATE_CHECK__ */") {
-		t.Fatalf("update-check marker not replaced")
+	if strings.Contains(script, "__QB_UPDATE_CHECK__") || strings.Contains(script, "QBITTORRENT_APP_VERSION") || strings.Contains(script, "QBITTORRENT_APP_ARCH") {
+		t.Fatal("self-update metadata leaked into injected script")
 	}
 	for _, want := range []string{
-		"window.QBITTORRENT_APP_ARCH=",
-		"window.QBITTORRENT_APP_VERSION=",
 		`var P="/app/qBittorrent-VueTorrent";`,
 		"window.fetch=function",
 		"XMLHttpRequest.prototype.open",
@@ -259,7 +256,7 @@ func TestRewriteHTML(t *testing.T) {
 	}
 	// 注入必须在 </head> 之前（浏览器按顺序执行，注入脚本要早于页面自身脚本）
 	headEnd := strings.Index(out, "</head>")
-	injectAt := strings.Index(out, "window.QBITTORRENT_APP_ARCH")
+	injectAt := strings.Index(out, "var P=")
 	if injectAt < 0 || headEnd < 0 || injectAt > headEnd {
 		t.Errorf("inject must happen before </head>")
 	}
@@ -286,7 +283,7 @@ func TestRewriteHTMLWithoutHead(t *testing.T) {
 	if !strings.Contains(out, "window.__qbtToken=") {
 		t.Fatal("token missing for head-less page")
 	}
-	if !strings.Contains(out, "window.QBITTORRENT_APP_ARCH") {
+	if !strings.Contains(out, "window.fetch=function") {
 		t.Fatal("inject script missing for head-less page")
 	}
 	bodyAt := strings.Index(out, "<body")
@@ -303,7 +300,7 @@ func TestRewriteHTMLWithoutHead(t *testing.T) {
 	if !strings.HasPrefix(out, "<script>window.__qbtToken=") {
 		t.Fatalf("bare fragment should be prefixed with token script, got %q", out[:60])
 	}
-	if !strings.Contains(out, "window.QBITTORRENT_APP_ARCH") {
+	if !strings.Contains(out, "window.fetch=function") {
 		t.Fatal("inject script missing for bare fragment")
 	}
 }
@@ -326,7 +323,7 @@ func TestRewriteHTMLNativeUI(t *testing.T) {
 	if !strings.Contains(out, `<a href="/app/qBittorrent-VueTorrent/foo">`) {
 		t.Errorf("native UI attr not rewritten")
 	}
-	if !strings.Contains(out, "window.QBITTORRENT_APP_ARCH") {
+	if !strings.Contains(out, "window.fetch=function") {
 		t.Errorf("inject script missing for native UI")
 	}
 }
@@ -596,38 +593,43 @@ func TestServeHTTPUpstreamDown(t *testing.T) {
 // 自有 API
 // ---------------------------------------------------------------------------
 
+func TestUpdateEndpointsAreNotOwned(t *testing.T) {
+	for _, path := range []string{
+		"/api/update/check",
+		"/api/update/install",
+		"/api/update/status",
+		"/api/update/download",
+	} {
+		if ownedAPIs[path] {
+			t.Errorf("self-update endpoint %q is still intercepted by the gateway", path)
+		}
+	}
+	for _, path := range []string{"/api/download-path", "/api/mcp/config"} {
+		if !ownedAPIs[path] {
+			t.Errorf("application API endpoint %q must remain owned by the gateway", path)
+		}
+	}
+}
+
 func TestOwnedAPITokenGuard(t *testing.T) {
 	gw := newTestGW(t, "http://127.0.0.1:1", "")
 
-	w := serve(gw, newReq("GET", "/app/qBittorrent-VueTorrent/api/update/status", nil))
-	if w.Code != http.StatusForbidden {
+	r := newReq("GET", "/app/qBittorrent-VueTorrent/api/download-path", nil)
+	if w := serve(gw, r); w.Code != http.StatusForbidden {
 		t.Fatalf("missing token status = %d, want 403", w.Code)
 	}
 
-	r := newReq("GET", "/app/qBittorrent-VueTorrent/api/update/status", nil)
+	r = newReq("GET", "/app/qBittorrent-VueTorrent/api/download-path", nil)
 	r.Header.Set("X-Qbt-Token", gw.apiToken)
-	w = serve(gw, r)
-	if w.Code != http.StatusOK {
-		t.Fatalf("with token status = %d, want 200: %s", w.Code, w.Body.String())
-	}
-	var payload map[string]any
-	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
-		t.Fatalf("bad json: %v", err)
-	}
-	if payload["success"] != true {
-		t.Fatalf("payload = %v", payload)
+	if w := serve(gw, r); w.Code != http.StatusOK {
+		t.Fatalf("valid token status = %d, want 200: %s", w.Code, w.Body.String())
 	}
 
-	r = newReq("GET", "/app/qBittorrent-VueTorrent/api/update/status", nil)
+	r = newReq("GET", "/app/qBittorrent-VueTorrent/api/download-path", nil)
 	r.Header.Set("X-Qbt-Token", gw.apiToken)
 	r.Header.Set("Sec-Fetch-Site", "cross-site")
 	if w := serve(gw, r); w.Code != http.StatusForbidden {
 		t.Fatalf("cross-site status = %d, want 403", w.Code)
-	}
-
-	r = newReq("GET", "/app/qBittorrent-VueTorrent/api/update/download", nil)
-	if w := serve(gw, r); w.Code != http.StatusNotFound {
-		t.Fatalf("missing package status = %d, want 404", w.Code)
 	}
 }
 
@@ -766,147 +768,6 @@ func TestMCPConfigEndpoint(t *testing.T) {
 	r.Header.Set("X-Qbt-Token", gw.apiToken)
 	if w := serve(gw, r); w.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("DELETE status = %d, want 405", w.Code)
-	}
-}
-
-// ---------------------------------------------------------------------------
-// 更新包校验
-// ---------------------------------------------------------------------------
-
-func TestValidateFPK(t *testing.T) {
-	dir := t.TempDir()
-	good := filepath.Join(dir, "good.fpk")
-	f, err := os.Create(good)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gz := gzip.NewWriter(f)
-	tw := tar.NewWriter(gz)
-	_ = tw.WriteHeader(&tar.Header{Name: "app/manifest", Mode: 0o644, Size: 3})
-	_, _ = tw.Write([]byte("abc"))
-	_ = tw.Close()
-	_ = gz.Close()
-	_ = f.Close()
-
-	if ok, reason := validateFPK(good); !ok {
-		t.Fatalf("valid fpk rejected: %s", reason)
-	}
-
-	bad := filepath.Join(dir, "bad.fpk")
-	if err := os.WriteFile(bad, []byte("<html>nope</html>"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if ok, _ := validateFPK(bad); ok {
-		t.Fatal("garbage accepted as fpk")
-	}
-
-	noManifest := filepath.Join(dir, "nomanifest.fpk")
-	f2, err := os.Create(noManifest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	gz2 := gzip.NewWriter(f2)
-	tw2 := tar.NewWriter(gz2)
-	_ = tw2.WriteHeader(&tar.Header{Name: "a/b.txt", Mode: 0o644, Size: 1})
-	_, _ = tw2.Write([]byte("x"))
-	_ = tw2.Close()
-	_ = gz2.Close()
-	_ = f2.Close()
-	if ok, _ := validateFPK(noManifest); ok {
-		t.Fatal("archive without manifest accepted")
-	}
-}
-
-func TestCompareVersion(t *testing.T) {
-	cases := []struct {
-		a, b string
-		want int
-	}{
-		{"5.3.1", "5.3.2", 1},
-		{"5.3.2", "5.3.1", -1},
-		{"5.3.1", "5.3.1", 0},
-		{"5.3", "5.3.0", 0},
-		{"5.4", "5.3.9", -1},
-		// x.y.z-N：同一版本线内按数值比较修订号
-		{"5.3.1-1", "5.3.1-2", 1},
-		{"5.3.1-2", "5.3.1-1", -1},
-		{"5.3.1-9", "5.3.1-10", 1},
-		{"5.3.1-1", "5.3.1-1", 0},
-		{"5.3.1", "5.3.1-1", 1},    // 无后缀 = 修订 0
-		{"5.3.1-1", "5.3.1", -1},   // 反向
-		{"5.3.1-9", "5.3.2-1", 1},  // 版本线优先于修订号
-		{"5.3.1-99", "5.3.1.1", 1}, // -N 压不过同前缀四段历史版本（v2 更新）
-		{"5.3.1.1", "5.3.1-99", -1},
-		// 历史四段 5.3.1.0：第 4 段为 0，补零后等价于 5.3.1-0，因此不会挡住 5.3.1-N
-		// 的更新（不需要额外的「版本归一化」）。第 4 段非 0 的历史版本仍按点分判为更高。
-		{"5.3.1.0", "5.3.1-2", 1},
-		{"5.3.1.0", "5.3.1-1", 1},
-		{"5.3.1.0", "5.3.1", 0},
-		{"5.3.1", "5.3.1.0", 0},
-		{"5.3.1.0", "5.3.1.1", 1},
-	}
-	for _, tc := range cases {
-		if got := compareVersion(tc.a, tc.b); got != tc.want {
-			t.Errorf("compare(%s,%s) = %d, want %d", tc.a, tc.b, got, tc.want)
-		}
-	}
-}
-
-// TestReFpkVersion 锁定更新包文件名的版本提取：-N 修订号必须一起取到，
-// 否则下载校验会拿 "5.3.1" 去比 API 返回的 "5.3.1-1"，更新被误判为版本不一致。
-//
-// 正则不写死包名（资产名里的包名是 appname，会随改名变化），只锁死
-// 「-<版本>-<架构>.fpk」这个尾巴。
-func TestReFpkVersion(t *testing.T) {
-	cases := []struct {
-		name, want string
-	}{
-		{"qbittorrent-5.3.1-1-amd64.fpk", "5.3.1-1"},
-		{"qbittorrent-5.3.1-10-arm64.fpk", "5.3.1-10"},
-		{"qbittorrent-5.3.1.1-amd64.fpk", "5.3.1.1"},
-		{"qbittorrent-5.3.1-arm64.fpk", "5.3.1"},
-		// 改名后的资产名（含 -N 修订号与四段历史版本）
-		{"qBittorrent-VueTorrent-5.3.1-2-amd64.fpk", "5.3.1-2"},
-		{"qBittorrent-VueTorrent-5.3.1-10-arm64.fpk", "5.3.1-10"},
-		{"qBittorrent-VueTorrent-5.3.1-arm64.fpk", "5.3.1"},
-	}
-	for _, tc := range cases {
-		m := reFpkVersion.FindStringSubmatch(tc.name)
-		if m == nil || m[1] != tc.want {
-			t.Errorf("reFpkVersion(%q) = %v, want %q", tc.name, m, tc.want)
-		}
-	}
-	if reFpkVersion.MatchString("qBittorrent-VueTorrent-5.3.1-2-amd64.fpk.sha256") {
-		t.Error("reFpkVersion 不应匹配非 .fpk 结尾的文件")
-	}
-}
-
-// TestFpkAssetMatches 锁定「更新包资产属于本应用」的判定。
-//
-// 改名（appname: qbittorrent -> qBittorrent-VueTorrent）之后，资产名里的包名部分
-// 跟着变；判定必须按当前 appname 收紧，否则会去装旧包名的包（装错包比不更新更糟）。
-func TestFpkAssetMatches(t *testing.T) {
-	app := "qBittorrent-VueTorrent"
-	cases := []struct {
-		name string
-		arch string
-		want bool
-	}{
-		{"qBittorrent-VueTorrent-5.3.1-2-amd64.fpk", "amd64", true},
-		{"qBittorrent-VueTorrent-5.3.1-2-arm64.fpk", "arm64", true},
-		{"qBittorrent-VueTorrent-5.3.1-2-arm64.fpk", "amd64", false}, // 架构不符
-		{"qbittorrent-5.3.1-1-amd64.fpk", "amd64", false},            // 旧包名，不是本应用
-		{"qBittorrent-VueTorrent-debug-amd64.fpk", "amd64", true},    // 版本形态不限制
-		{"qBittorrent-VueTorrent-5.3.1-2-amd64.fpk.sha256", "amd64", false},
-		{"other-5.3.1-2-amd64.fpk", "amd64", false},
-	}
-	for _, tc := range cases {
-		if got := fpkAssetMatches(tc.name, tc.arch, app); got != tc.want {
-			t.Errorf("fpkAssetMatches(%q,%q) = %v, want %v", tc.name, tc.arch, got, tc.want)
-		}
-	}
-	if fpkAssetMatches("qBittorrent-VueTorrent-5.3.1-2-amd64.fpk", "amd64", "") {
-		t.Error("appname 为空时不应匹配任何资产")
 	}
 }
 
@@ -1087,7 +948,6 @@ func TestIsHashedAsset(t *testing.T) {
 		"/assets/index-abcdefgh.js":     false, // 全小写纯字母：不当作哈希（避免误长缓存）
 		"/assets/logo.png":              false,
 		"/sw.js":                        false,
-		"/update-check.js":              false,
 		"/js/app.js":                    false,
 		"/assets/index-B1x2Y3z4.js?v=1": false, // 与 Python 一致：带 query 不参与哈希判定
 		"/assets/a-b-c-d-e-f-g-h-i.jss": false,

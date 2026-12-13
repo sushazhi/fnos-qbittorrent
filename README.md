@@ -79,7 +79,6 @@ VueTorrent 为默认WebUI，如需切换至原生WebUI请在 qBittorrent 设置�
 - 非HTML响应保留gzip压缩透传，HTML响应解压重写
 - 动态读取配置文件端口，WebUI改端口后自动生效
 - 静态资源按字节数上限做 LRU 缓存（内容哈希资源改写为 immutable 长缓存）
-- 统一更新检测脚本注入（`update-check.js`），VueTorrent（构建注入）与原生WebUI（网关注入）共用
 - 目录选择器注入（`picker.js`）：只给 VueTorrent 的路径输入框挂 fnOS 文件夹选择器按钮（原生 WebUI 不注入按钮），并托管授权回调页（`__qb-pick-callback.html`）
 
 ---
@@ -135,7 +134,6 @@ python build.py --force
 - **自动编译网关代理**：按 `--arch` 交叉编译 `gateway/`（`CGO_ENABLED=0`，纯静态，无 glibc 依赖），产物写入 `app/bin/qbittorrent-gateway-<arch>`
 - 自动获取对应版本的qBittorrent-nox和VueTorrent
 - 智能代理策略：直连优先、加速源兜底。先直连 `github.com`，用 15 秒短超时（`DIRECT_PROBE_TIMEOUT`）探测连接与首包；探测失败才按 `gh-proxy.com` → `v4.gh-proxy.org` → `ghfast.top` → `ghproxy.imciel.com` 顺序切换。直连可用时享满速，被墙时最多只损失一次探测的时间
-- 统一更新检测脚本（`app/ui/update-check.js`），同时服务于VueTorrent与原生WebUI
 - 构建产物输出到项目根目录：`qBittorrent-VueTorrent-<版本>-<架构>.fpk`
 
 ### 🧪 本地回归测试
@@ -463,7 +461,7 @@ qBittorrent WebUI API 有 100+ 端点，除上述专属工具外，`qb_api_reque
 
 > `manifest` 与 `vuetorrent.version` 共同描述「这个版本号对应的包内容」，两者始终进同一个提交，避免 tag 指向一半旧一半新的状态。构建默认按 `vuetorrent.version` 下载 WebUI（不再取 latest），同一个 tag 隔几天重建得到的包内容一致。
 
-> `manifest` 的 `changelog` **只保留最新版本这一条**：每次同步都会整行覆盖，不会把历史版本的更新内容一直累加。GitHub Release 说明与 App 内「发现新版本」提示都取自这一条。
+> `manifest` 的 `changelog` **只保留最新版本这一条**：每次同步都会整行覆盖，不会把历史版本的更新内容一直累加。GitHub Release 说明取自这一条；应用版本更新由 fnOS 应用中心统一分发。
 
 > GitHub Actions 的 cron 无法直接表达「每月最后一天」，因此工作流用 `cron: '0 0 28-31 * *'` 触发，再在运行时判断「明天是否为 1 号」来收敛到真正的月末；被排队延迟到次月 1–3 号的运行也按上月末补跑。
 
@@ -492,9 +490,9 @@ qBittorrent WebUI API 有 100+ 端点，除上述专属工具外，`qb_api_reque
 - fnOS 应用中心按**数值**比较修订号：`5.3.1-2 > 5.3.1-1`、`5.3.1-10 > 5.3.1-9` 都成立（不是字符串比较）。
 - `-N` 只压得过同一版本线内的包，压不过已安装的同前缀四段版本（`5.3.1-99 < 5.3.1.1`）；历史上发布过四段的版本线，只能靠抬高前三段越过。
 - 不再使用四段 `x.y.z.N`：fnpack 1.3.x 会直接拒绝该形态，无法签名打包；`-N` 是 fnpack 原生接受的形态。
-- **产物名与发布资产名跟随 appname**：`<appname>-<版本>-<架构>.fpk`（当前即 `qBittorrent-VueTorrent-<版本>-<架构>.fpk`）。fnOS 应用中心按包名匹配上传的文件、网关的应用内更新也按 appname 匹配 release 资产，`build.py`、CI 与 `gateway/update.go` 都从 `manifest` 的 appname 推导，**不要在任何一处写死包名**。
+- **产物名与发布资产名跟随 appname**：`<appname>-<版本>-<架构>.fpk`（当前即 `qBittorrent-VueTorrent-<版本>-<架构>.fpk`）。fnOS 应用中心按包名匹配上传的文件，`build.py` 与 CI 都从 `manifest` 的 appname 推导，**不要在任何一处写死包名**。
 - 发版前可在真机预检升级判定：`fnos-cli app install-fpk qBittorrent-VueTorrent-5.3.1-2-arm64.fpk --volume-id <id> --dry-run --yes`，确认输出里 `canUpgrade` 为 true。
-- 网关（`gateway/update.go`）与前端（`app/ui/update-check.js`）的版本比较按同一规则实现，应用内「发现新版本」与 fnOS 应用中心的判定一致。
+- 应用更新统一通过 fnOS 应用中心发布和安装；GitHub Release 仅用于项目构建产物与版本说明。
 
 ---
 
@@ -511,7 +509,6 @@ fnos-qbittorrent/
 │       ├── vuetorrent/            # VueTorrent WebUI（按 vuetorrent.version 下载）
 │       ├── config                 # 应用入口配置
 │       ├── images/                # 应用图标
-│       └── update-check.js        # 更新检测脚本
 ├── gateway/                       # 网关代理 Go 源码
 │   ├── main.go / server.go        # 进程入口、HTTP 服务与自检
 │   ├── proxy.go                   # 反向代理核心（转发/重试）
@@ -521,7 +518,6 @@ fnos-qbittorrent/
 │   ├── cache.go                   # 静态资源 LRU 缓存
 │   ├── config.go                  # qBittorrent.conf 解析
 │   ├── api.go                     # 代理自有 /api 端点
-│   ├── update.go                  # 更新检测与 fpk 下载
 │   ├── mcp.go                     # MCP 子进程托管
 │   ├── password.go / probe.go     # password-hash / probe-port 子命令
 │   ├── trim.go / syslang.go       # fnOS 开放 API 客户端、系统语言
