@@ -208,12 +208,10 @@ func TestInjectScriptRendering(t *testing.T) {
 	if !strings.Contains(script, `border-radius:50%`) && !strings.Contains(script, "50%") {
 		t.Fatalf("expected CSS 50%% to render as 50%%")
 	}
-	if strings.Contains(script, "/* __QB_UPDATE_CHECK__ */") {
-		t.Fatalf("update-check marker not replaced")
+	if strings.Contains(script, "__QB_UPDATE_CHECK__") || strings.Contains(script, "QBITTORRENT_APP_VERSION") || strings.Contains(script, "QBITTORRENT_APP_ARCH") {
+		t.Fatal("self-update metadata leaked into injected script")
 	}
 	for _, want := range []string{
-		"window.QBITTORRENT_APP_ARCH=",
-		"window.QBITTORRENT_APP_VERSION=",
 		`var P="/app/qBittorrent-VueTorrent";`,
 		"window.fetch=function",
 		"XMLHttpRequest.prototype.open",
@@ -259,7 +257,7 @@ func TestRewriteHTML(t *testing.T) {
 	}
 	// 注入必须在 </head> 之前（浏览器按顺序执行，注入脚本要早于页面自身脚本）
 	headEnd := strings.Index(out, "</head>")
-	injectAt := strings.Index(out, "window.QBITTORRENT_APP_ARCH")
+	injectAt := strings.Index(out, "var P=")
 	if injectAt < 0 || headEnd < 0 || injectAt > headEnd {
 		t.Errorf("inject must happen before </head>")
 	}
@@ -286,7 +284,7 @@ func TestRewriteHTMLWithoutHead(t *testing.T) {
 	if !strings.Contains(out, "window.__qbtToken=") {
 		t.Fatal("token missing for head-less page")
 	}
-	if !strings.Contains(out, "window.QBITTORRENT_APP_ARCH") {
+	if !strings.Contains(out, "window.fetch=function") {
 		t.Fatal("inject script missing for head-less page")
 	}
 	bodyAt := strings.Index(out, "<body")
@@ -303,7 +301,7 @@ func TestRewriteHTMLWithoutHead(t *testing.T) {
 	if !strings.HasPrefix(out, "<script>window.__qbtToken=") {
 		t.Fatalf("bare fragment should be prefixed with token script, got %q", out[:60])
 	}
-	if !strings.Contains(out, "window.QBITTORRENT_APP_ARCH") {
+	if !strings.Contains(out, "window.fetch=function") {
 		t.Fatal("inject script missing for bare fragment")
 	}
 }
@@ -326,7 +324,7 @@ func TestRewriteHTMLNativeUI(t *testing.T) {
 	if !strings.Contains(out, `<a href="/app/qBittorrent-VueTorrent/foo">`) {
 		t.Errorf("native UI attr not rewritten")
 	}
-	if !strings.Contains(out, "window.QBITTORRENT_APP_ARCH") {
+	if !strings.Contains(out, "window.fetch=function") {
 		t.Errorf("inject script missing for native UI")
 	}
 }
@@ -596,38 +594,21 @@ func TestServeHTTPUpstreamDown(t *testing.T) {
 // 自有 API
 // ---------------------------------------------------------------------------
 
-func TestOwnedAPITokenGuard(t *testing.T) {
-	gw := newTestGW(t, "http://127.0.0.1:1", "")
-
-	w := serve(gw, newReq("GET", "/app/qBittorrent-VueTorrent/api/update/status", nil))
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("missing token status = %d, want 403", w.Code)
+func TestUpdateEndpointsAreNotOwned(t *testing.T) {
+	for _, path := range []string{
+		"/api/update/check",
+		"/api/update/install",
+		"/api/update/status",
+		"/api/update/download",
+	} {
+		if ownedAPIs[path] {
+			t.Errorf("self-update endpoint %q is still intercepted by the gateway", path)
+		}
 	}
-
-	r := newReq("GET", "/app/qBittorrent-VueTorrent/api/update/status", nil)
-	r.Header.Set("X-Qbt-Token", gw.apiToken)
-	w = serve(gw, r)
-	if w.Code != http.StatusOK {
-		t.Fatalf("with token status = %d, want 200: %s", w.Code, w.Body.String())
-	}
-	var payload map[string]any
-	if err := json.Unmarshal(w.Body.Bytes(), &payload); err != nil {
-		t.Fatalf("bad json: %v", err)
-	}
-	if payload["success"] != true {
-		t.Fatalf("payload = %v", payload)
-	}
-
-	r = newReq("GET", "/app/qBittorrent-VueTorrent/api/update/status", nil)
-	r.Header.Set("X-Qbt-Token", gw.apiToken)
-	r.Header.Set("Sec-Fetch-Site", "cross-site")
-	if w := serve(gw, r); w.Code != http.StatusForbidden {
-		t.Fatalf("cross-site status = %d, want 403", w.Code)
-	}
-
-	r = newReq("GET", "/app/qBittorrent-VueTorrent/api/update/download", nil)
-	if w := serve(gw, r); w.Code != http.StatusNotFound {
-		t.Fatalf("missing package status = %d, want 404", w.Code)
+	for _, path := range []string{"/api/download-path", "/api/mcp/config"} {
+		if !ownedAPIs[path] {
+			t.Errorf("application API endpoint %q must remain owned by the gateway", path)
+		}
 	}
 }
 
