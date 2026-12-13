@@ -1,8 +1,8 @@
 package main
 
 import (
-	"compress/gzip"
 	"bufio"
+	"compress/gzip"
 	"bytes"
 	"crypto/sha1"
 	"encoding/base64"
