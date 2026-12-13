@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"net/http"
 	"os"
+	"path"
 	"sync"
 	"time"
 )
@@ -35,6 +36,9 @@ const (
 	// trimSocketPath 是 fnOS 后端开放 API 的 Unix socket。
 	trimSocketPath = "/var/run/trim_open_gateway_apiscope.socket"
 )
+
+// appName 是 manifest 的包标识，从统一网关路径前缀推导，避免重复维护。
+var appName = path.Base(appPrefix)
 
 // Gateway 聚合代理进程的全部运行期状态。
 //
