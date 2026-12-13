@@ -9,11 +9,15 @@
  *
  *  1) fnOS 桌面 iframe（VueTorrent 默认）：页面有 Penpal 桥，直接调
  *     sdk.pickUserFile({directory:true})，宿主弹出选择器并同步返回路径。
- *     选择器会顺带把该目录授权给应用用户，qBittorrent 进程之后才写得进去。
  *
  *  2) 独立标签页（原生 WebUI 默认、或点「新标签页打开」）：没有 Penpal 对端，
  *     必须走官方路由授权：window.open('/app-auth/pick-user-file?...&redirectUri='),
  *     系统授权完成后跳到回调页，回调页用 window.opener.postMessage 把结果送回。
+ *
+ * 选完之后不直接回填，先做一次「授权体检」（见 3.5 节）：
+ *  - 调网关 /api/check-dir 真的写一次目录，确认应用进程能写；
+ *  - 写不进去时明说原因，并给一个「去授权」按钮走 /app-auth/authorize-*-file
+ *    给这个已知路径补授权，而不是丢一句「没有权限」了事。
  *
  * 安全与降级约定：
  *  - 任何异常都不能影响宿主页面：所有入口 try/catch，装饰失败静默跳过；
@@ -26,7 +30,8 @@
 
   // 启动标记：脚本未执行（没注入 / 被 CSP 拦截 / 旧构建）时连这个都没有。
   // 排查时先看 window.__qbPickLoaded，再看 window.__qbPickError。
-  window.__qbPickLoaded = "1.0.0";
+  var PICKER_VERSION = "1.3.0";
+  window.__qbPickLoaded = PICKER_VERSION;
 
   if (window.__qbPick) {
     return;
@@ -35,16 +40,29 @@
   try {
 
   var PREFIX = "{{PREFIX}}";
-  var APP_NAME = "qbittorrent";
+  // appName 必须是安装包名（manifest 的 appname），不是包里的数据共享名。
+  // 之前这里硬编码 "qbittorrent"，而 manifest 的 appname 是 qBittorrent-VueTorrent，
+  // 系统侧把 /app-auth 请求判成「不是本机应用」→ 授权页秒退、回调直接 access_denied。
+  // 表现就是：点目录按钮不弹授权窗口，只提示「没有获得该目录的授权」。
+  // 从网关前缀推导，应用改名时不会再错位。
+  var APP_NAME = PREFIX.replace(/^\/app\//, "").replace(/\/+$/, "") || "qBittorrent-VueTorrent";
   var CALLBACK_PATH = PREFIX + "/__qb-pick-callback.html";
 
   // fnOS 授权路由：方法名 -> /app-auth 下的子路径
+  //  - pick-*      ：弹出系统选择器，选完由系统顺带把目录授权给应用；
+  //  - authorize-* ：不开选择器，只给「已经知道路径」的目录补授权（URL 必须带 path）。
+  //    这是「选完发现写不进去」时唯一的补救入口。
+  //  - 用户空间与共享空间是两套通道：用 pick-user-file 选了共享空间目录，
+  //    系统不会把权限授给应用用户，必须走 shared 系列。
   var AUTH_ROUTES = {
     pickUserFile: "pick-user-file",
     pickFile: "pick-user-file",
     pickSharedFile: "pick-shared-file",
-    authorizeUserFile: "authorize-user-file"
+    authorizeUserFile: "authorize-user-file",
+    authorizeSharedFile: "authorize-shared-file"
   };
+  // 只授权、不选择的方法：回调里没有 path，status=success 就代表授权通过
+  var AUTHORIZE_METHODS = { authorizeUserFile: 1, authorizeSharedFile: 1 };
   // 选择器左侧可见分组（老系统不认识的枚举会被忽略，不影响主流程）
   var SIDEBAR_GROUPS = ["myFiles", "otherShare", "external", "remote", "favorites", "team"];
 
@@ -65,11 +83,18 @@
   var ORIGIN = window.location.protocol + "//" + window.location.host;
   var UNDER_GATEWAY = window.location.pathname === PREFIX ||
     window.location.pathname.indexOf(PREFIX + "/") === 0;
+  // 独立标签页（原生 WebUI 默认就是这么打开的）：没有 Penpal 桥，平台的选择器页
+  // 在拿不到 SDK 会话时不会渲染选择器，而是直接按「应用已授权目录」回 success，
+  // 于是点了看起来成功、实际什么都没选。平台也没把 web SDK 暴露到 window 上，
+  // 这里不装作能用：点按钮改成明确提示去桌面窗口选。
+  var STANDALONE_WEB = UNDER_GATEWAY && !IS_IFRAME && !HOST_FRAME;
   var DEBUG = /[?&]qbdebug=1(?:&|$)/.test(window.location.search);
 
   var HOST_READY_WAIT = 4000;      // 等 Penpal 桥就绪的上限
   var HOST_PROBE_WAIT = 2500;      // 探测宿主是否真的响应（决定走直调还是授权路由）
   var PICK_TIMEOUT = 10 * 60 * 1000; // 一次选择最多等 10 分钟（翻目录可能很久）
+  var PROBE_TIMEOUT = 3000;        // /api/check-dir 写探针超时
+  var AUTHORIZE_TIMEOUT = 3 * 60 * 1000; // 补授权最多等 3 分钟
   var SCAN_DELAY = 250;            // 原生 DOM 扫描节流
   var VUE_WALK_MIN_GAP = 1200;     // Vue 组件树遍历最小间隔
 
@@ -117,14 +142,21 @@
         ".qb-pick-toast.error i{background:#ef4444;}" +
         ".qb-pick-toast.warning i{background:#f59e0b;}" +
         ".qb-pick-toast.info i{background:#3b82f6;}" +
-        ".qb-pick-toast span{flex:1 1 auto;}";
+        ".qb-pick-toast span{flex:1 1 auto;}" +
+        ".qb-pick-toast button.qb-pick-toast-action,a.qb-pick-toast-action{flex:0 0 auto;margin-left:2px;" +
+          "padding:3px 10px;border:1px solid currentColor;border-radius:6px;" +
+          "background:transparent;color:inherit;font:inherit;font-size:12px;" +
+          "line-height:1.4;cursor:pointer;opacity:.85;text-decoration:none;white-space:nowrap;}" +
+        ".qb-pick-toast button.qb-pick-toast-action:hover,a.qb-pick-toast-action:hover{opacity:1;background:rgba(127,127,127,.22);}";
       (document.head || document.documentElement).appendChild(st);
     } catch (e) {
       debug("inject style failed", e);
     }
   }
 
-  function toast(type, message) {
+  // action: {label, onClick, hold} —— 可选的操作按钮（例如「去授权」）。
+  // 带按钮的提示停留更久（默认 12s），避免用户还没看清就消失了。
+  function toast(type, message, action) {
     try {
       injectStyle();
       var colors = { success: "#22c55e", error: "#ef4444", warning: "#f59e0b", info: "#3b82f6" };
@@ -137,12 +169,46 @@
       text.textContent = String(message === undefined ? "" : message);
       el.appendChild(icon);
       el.appendChild(text);
-      (document.body || document.documentElement).appendChild(el);
-      later(function () {
+      var timer = null;
+      function remove() {
+        if (timer) { clearTimeout(timer); timer = null; }
         try { if (el.parentNode) { el.parentNode.removeChild(el); } } catch (e) {}
-      }, 3600);
+      }
+      var hasAction = !!(action && action.label &&
+        (typeof action.onClick === "function" || action.href));
+      if (hasAction) {
+        var act;
+        if (action.href) {
+          // 真实 <a target="_blank">：用户手势直接点链接不受弹窗拦截限制，
+          // 是「window.open 被拦」时唯一可靠能打开系统授权页的方式。
+          act = document.createElement("a");
+          act.href = String(action.href);
+          act.target = "_blank";
+          act.rel = "noopener";
+        } else {
+          act = document.createElement("button");
+          act.type = "button";
+        }
+        act.className = "qb-pick-toast-action";
+        act.textContent = String(action.label);
+        act.addEventListener("click", function (ev) {
+          try { if (ev && ev.stopPropagation) { ev.stopPropagation(); } } catch (e) {}
+          if (action.href) {
+            // 链接：交给浏览器打开新标签页，不 preventDefault，也不清提示条
+            return;
+          }
+          try { if (ev && ev.preventDefault) { ev.preventDefault(); } } catch (e) {}
+          remove();
+          try { action.onClick(); } catch (e) { debug("toast action failed", e); }
+        });
+        el.appendChild(act);
+      }
+      (document.body || document.documentElement).appendChild(el);
+      timer = later(remove, hasAction ? (action.hold || 12000) : 3600);
+      return el;
     } catch (e) {
       debug("toast failed", e);
+      return null;
     }
   }
 
@@ -169,6 +235,10 @@
     }
   }
 
+  function isAuthorizeMethod(method) {
+    return !!AUTHORIZE_METHODS[method];
+  }
+
   function buildAuthURL(method, params, state) {
     params = params || {};
     var route = AUTH_ROUTES[method] || AUTH_ROUTES.pickUserFile;
@@ -179,6 +249,13 @@
       "state=" + encodeURIComponent(state || randomState()),
       "redirectUri=" + encodeURIComponent(CALLBACK_PATH)
     ];
+    if (isAuthorizeMethod(method)) {
+      // authorize-* 必须带 path：系统按它决定授权哪个目录。少发一个必然无效的
+      // URL 比多发更糟（用户会停在授权页或直接失败），这里返回空串交给调用方处理。
+      if (!params.path) { return ""; }
+      parts.push("path=" + encodeURIComponent(String(params.path)));
+      return ORIGIN + "/app-auth/" + route + "?" + parts.join("&");
+    }
     if (params.directory) { parts.push("directory=true"); }
     if (params.accept && params.accept.length) {
       parts.push("accept=" + encodeURIComponent(params.accept.join(",")));
@@ -240,6 +317,12 @@
     }
   }
 
+  // 最近一次补授权拿到的错误码（access_denied 等），用于给用户更准确的提示。
+  var lastAuthorizeError = "";
+  // 最近一次真正打开的授权页 URL：出问题时可以直接复制到新标签页打开，
+  // 判断是「页面自己秒退」还是「被弹窗策略掐掉」。
+  var lastAuthUrl = "";
+
   // 回调页把结果 postMessage 回来；只认同源且 state 对得上的消息。
   try {
     window.addEventListener("message", function (ev) {
@@ -248,13 +331,32 @@
         var data = ev.data;
         if (!data || data.type !== "qb:pick" || typeof data.state !== "string") { return; }
         var entry = pending[data.state];
-        if (!entry) { return; }
+        // 把系统回调的原始结论留在 lastPick 里：失败时能直接看出是 access_denied、
+        // state 没对上，还是系统根本没回话。
+        if (lastPick) {
+          lastPick.authMsg = {
+            status: String(data.status || ""),
+            error: String(data.error || ""),
+            method: String(data.method || ""),
+            appName: String(data.appName || ""),
+            stateMatch: !!entry
+          };
+        }
+        if (!entry) { debug("unmatched auth message", data); return; }
         delete pending[data.state];
+        // 补授权通道：回调里没有 path，status=success 就代表授权通过。
+        if (entry.kind === "authorize") {
+          if (data.status === "success") { entry.resolve(true); return; }
+          if (data.status === "error" && data.error) { lastAuthorizeError = String(data.error); }
+          entry.resolve(data.status === "error" ? false : null);
+          return;
+        }
         var paths = data.paths || [];
         if (data.status === "success" && paths.length) {
           entry.resolve(paths[0]);
         } else {
           if (data.status === "error" && data.error) {
+            if (lastPick) { lastPick.reason = "auth-error:" + data.error; }
             toast("error", data.error === "access_denied" ? "没有获得该目录的授权" : ("授权失败：" + data.error));
           }
           entry.resolve(null);
@@ -336,11 +438,18 @@
   } catch (e) {}
 
   // 独立标签页：弹出系统授权页，等回调页 postMessage。
-  function pickViaAuth(opts) {
+  // kind='pick' 时 resolve 路径字符串；kind='authorize' 时 resolve true/false/null。
+  function openAuthFlow(method, params, kind, timeoutMs) {
     return new Promise(function (resolve) {
       cancelActiveAuth();
       var state = randomState();
-      var url = buildAuthURL("pickUserFile", opts, state);
+      var url = buildAuthURL(method, params, state);
+      if (url) { lastAuthUrl = url; }
+      if (!url) {
+        toast("error", "缺少要授权的目录路径，无法发起授权");
+        resolve(null);
+        return;
+      }
       var win = null;
       try {
         win = window.open(url, "qbPickAuth", "width=780,height=660,menubar=no,toolbar=no,status=no");
@@ -349,7 +458,18 @@
       }
       if (!win) {
         if (lastPick) { lastPick.reason = "popup-blocked"; }
-        toast("error", "浏览器拦截了目录选择窗口，请允许本站弹出窗口后重试");
+        if (kind === "authorize") {
+          // fnOS 应用窗口 / 被策略限制的页面里，window.open 几乎一定被拦。这里给一个
+          // 真实链接：用户手势点 <a target="_blank"> 不受弹窗拦截限制，比让他复制
+          // 粘贴可靠得多。授权在新标签页完成，本页靠轮询写探针自动回填。
+          toast("error", "系统授权页没能自动打开，点右侧按钮打开并确认授权", {
+            label: "打开授权页",
+            href: url,
+            hold: 30000
+          });
+        } else {
+          toast("error", "浏览器拦截了选择器窗口，请允许本站弹出窗口后重试");
+        }
         resolve(null);
         return;
       }
@@ -363,19 +483,22 @@
         if (activeAuth && activeAuth.state === state) { activeAuth = null; }
       }
       pending[state] = {
-        resolve: function (path) {
+        kind: kind,
+        resolve: function (value) {
           cleanup();
-          resolve(path);
+          resolve(value);
         }
       };
       timer = setTimeout(function () {
         if (pending[state]) {
           delete pending[state];
           cleanup();
-          toast("warning", "目录选择超时，请重试");
+          toast("warning", kind === "authorize"
+            ? "授权超时。若授权页始终没出现，可能是系统版本过低不支持应用内授权，请在 系统设置 → 应用 → qBittorrent → 访问权限 中手动授权"
+            : "目录选择超时，请重试");
           resolve(null);
         }
-      }, PICK_TIMEOUT);
+      }, timeoutMs || PICK_TIMEOUT);
       // 用户直接关掉授权窗口 = 取消：不弹错误，只清理。
       poll = setInterval(function () {
         var closed = false;
@@ -384,9 +507,16 @@
         if (!pending[state]) { return; }
         delete pending[state];
         cleanup();
+        // 没有收到回调就关了窗：多半是系统侧拒了这次请求（appName / redirectUri
+        // 不被认可），页面秒退。留个痕迹，便于 diag 里区分「用户取消」和「被拒」。
+        if (lastPick && !lastPick.reason) { lastPick.reason = "auth-window-closed"; }
         resolve(null);
       }, 700);
     });
+  }
+
+  function pickViaAuth(opts) {
+    return openAuthFlow("pickUserFile", opts, "pick", PICK_TIMEOUT);
   }
 
   // iframe：直接调宿主 JS SDK。返回 '__NO_HOST__' 表示桥不可用，由调用方回退到授权路由。
@@ -472,6 +602,7 @@
     }
     if (!list || !list.length) {
       if (res && res.msg) {
+        // 宿主拒绝时 msg 才是真正原因（例如"路径不在授权范围内"），不能吞成"未选择"
         toast("warning", res.msg);
       } else if (res && typeof res.code === "number" && res.code !== 0) {
         toast("warning", "未选择目录");
@@ -496,7 +627,8 @@
       at: Date.now(),
       channel: HOST_FRAME ? "host" : "auth",
       directory: request.directory !== false,
-      stage: "started"
+      stage: "started",
+      decision: ""
     };
 
     if (!UNDER_GATEWAY) {
@@ -529,11 +661,318 @@
   }
 
   // 收尾时把结果写进 lastPick，diag() 里能直接看到最后一次点击停在哪一步。
+  // 同时无条件打一行日志：用户复现后直接复制这行就能定位，不用记命令。
   function finishPick(path) {
     lastPick.finishedAt = Date.now();
     lastPick.path = path || "";
     lastPick.stage = path ? "done" : "cancelled";
+    try {
+      if (window.console && console.info) { console.info("[qb-pick] pick", lastPick); }
+    } catch (e) {}
     return path;
+  }
+
+  /* ======================================================================
+   * 3.5 选择后的「授权体检」
+   *
+   * fnOS 的选择器理论上会顺手把所选目录授权给应用用户，但实际并不总成立：
+   *  - 用 pick-user-file 通道选了共享空间（其他空间 / 团队空间）的目录；
+   *  - 老系统的 pick 不带授权，或宿主只把权限给了当前用户而不是应用；
+   *  - 用户在授权页按了取消，但系统仍把路径带回来了。
+   * 这些情况下路径能拿到、写却会失败，只看字符串判断不出来，所以选完先让网关
+   * 真的写一次（POST /api/check-dir，内部 os.CreateTemp + 写 1 字节 + 删除），
+   * 写不进去再明说原因 + 提供「去授权」入口，而不是丢一句「没有权限」。
+   * ==================================================================== */
+
+  // 共享空间路径：必须走 pick-shared-file / authorize-shared-file 通道，
+  // 用用户空间通道选这些目录，系统不会把权限授给应用用户。
+  var SHARED_PATH_RE = /\/(?:@appshare|@team|@timemachine)\//i;
+
+  function isSharedPath(path) {
+    var p = String(path || "");
+    return SHARED_PATH_RE.test(p) || /^\/share\//i.test(p);
+  }
+
+  var PROBE_HINTS = {
+    eacces: "没有写入权限（这个目录还没授权给应用）",
+    erofs: "存储空间是只读的",
+    enospc: "存储空间已满",
+    enoent: "目录不存在",
+    notdir: "不是文件夹",
+    eio: "写入失败"
+  };
+
+  function probeHint(res) {
+    return (res && res.message) || PROBE_HINTS[(res && res.errno) || ""] || "无法写入该目录";
+  }
+
+  // 写探针。返回值 ok=true 才允许回填；探针本身不可用（老网关没有该端点、
+  // 网络错误、响应畸形）时按「未知」放行 —— 探针失败不该拦住正常的选择。
+  function checkDir(path) {
+    return new Promise(function (resolve) {
+      var settled = false;
+      var timer = setTimeout(function () {
+        if (settled) { return; }
+        settled = true;
+        resolve({ ok: true, unknown: true });
+      }, PROBE_TIMEOUT);
+      function finish(v) {
+        if (settled) { return; }
+        settled = true;
+        clearTimeout(timer);
+        resolve(v);
+      }
+      try {
+        window.fetch(PREFIX + "/api/check-dir", {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Qbt-Token": window.__qbtToken || ""
+          },
+          body: JSON.stringify({ path: path })
+        }).then(function (r) { return r.json(); }).then(function (d) {
+          if (!d || d.success !== true || typeof d.ok !== "boolean") {
+            finish({ ok: true, unknown: true });
+            return;
+          }
+          finish({
+            ok: d.ok === true,
+            errno: d.errno || "",
+            message: d.message || "",
+            displayPath: d.displayPath || path,
+            hasACL: d.hasACL !== false,
+            diag: d.diag || null
+          });
+        }, function (err) {
+          debug("check-dir failed", err);
+          finish({ ok: true, unknown: true });
+        });
+      } catch (e) {
+        finish({ ok: true, unknown: true });
+      }
+    });
+  }
+
+  // 从 /vol1/1000/a/b.torrent 取父目录（文件类字段要校验父目录能不能写）
+  function parentDirOf(path) {
+    var p = String(path || "").replace(/[\/\\]+$/, "");
+    var i = Math.max(p.lastIndexOf("/"), p.lastIndexOf("\\"));
+    return i > 0 ? p.slice(0, i) : p;
+  }
+
+  // 宿主没实现该方法时的报错文案各家不一致，只能粗判。
+  // 判成「不支持」比判成「被拒」安全：前者退回授权页，用户还能继续操作。
+  var UNSUPPORTED_METHOD_RE = /not\s*(?:found|support|implement)|unknown|unsupported|未实现|不支持|不存在/i;
+
+  function isUnsupportedMethodError(res) {
+    return UNSUPPORTED_METHOD_RE.test(String((res && res.msg) || ""));
+  }
+
+  // 让宿主直接给一个已知路径补授权（不开选择器）。
+  // resolve：true 已授权 / false 被拒 / null 宿主没有这个方法（调用方改走授权页）。
+  //
+  // 返回形状按官方文档是 AppBridgeResponse<string[]>：{code, msg, data}，
+  // code=0 且 data 非空才算成功。之前按「data 是布尔」判断，成功也会被当成
+  // 没结论，结果再弹一次授权窗口，用户要确认两遍。
+  function hostAuthorize(method, path) {
+    var sdk = window.__qbSdk;
+    return new Promise(function (resolve) {
+      var settled = false;
+      var timer = setTimeout(function () {
+        if (settled) { return; }
+        settled = true;
+        resolve(null);
+      }, HOST_PROBE_WAIT);
+      function finish(value) {
+        if (settled) { return; }
+        settled = true;
+        clearTimeout(timer);
+        resolve(value);
+      }
+      try {
+        sdk[method](path).then(function (res) {
+          if (!res) { finish(null); return; }
+          if (typeof res.code === "number" && res.code !== 0) {
+            lastAuthorizeError = String(res.msg || ("code " + res.code));
+            finish(isUnsupportedMethodError(res) ? null : false);
+            return;
+          }
+          if (Object.prototype.toString.call(res.data) === "[object Array]") {
+            finish(res.data.length > 0);
+            return;
+          }
+          // 个别宿主版本仍回布尔值，兼容一下
+          if (typeof res.data === "boolean") { finish(res.data); return; }
+          // code=0 但 data 为空：用户没确认，或宿主只回了空的成功
+          finish(false);
+        }, function (err) {
+          debug("host authorize rejected", err);
+          lastAuthorizeError = String((err && err.message) || "");
+          finish(null);
+        });
+      } catch (e) {
+        debug("host authorize threw", e);
+        finish(null);
+      }
+    });
+  }
+
+  // 给已知路径补授权：resolve true（已授权）/ false（被拒）/ null（取消或没结论）。
+  function requestAuthorize(path) {
+    var method = isSharedPath(path) ? "authorizeSharedFile" : "authorizeUserFile";
+    lastAuthorizeError = "";
+    var sdk = HOST_FRAME ? window.__qbSdk : null;
+    // 只能按宿主方法表判断能不能直调：Penpal shim 无条件定义了 authorizeUserFile /
+    // authorizeSharedFile，用 typeof 一律为 function，老宿主会被当成「支持」，
+    // 调过去必然失败，然后退回授权页时又被 iframe 弹窗策略拦掉 —— 用户只看到一句提示。
+    var supported = false;
+    try {
+      supported = !!(sdk && typeof sdk.has === "function" && sdk.has(method));
+    } catch (e) {}
+    var direct = !!(supported && hostProbe.ok);
+    if (!direct) {
+      return openAuthFlow(method, { path: path }, "authorize", AUTHORIZE_TIMEOUT);
+    }
+    return hostAuthorize(method, path).then(function (granted) {
+      if (granted !== null) { return granted; }
+      // 宿主没有给出明确结论（方法未实现 / 抛错）：退回系统授权窗口
+      return openAuthFlow(method, { path: path }, "authorize", AUTHORIZE_TIMEOUT);
+    });
+  }
+
+  // 写探针失败时把现场打到控制台：用户把这一行贴出来就能判断是「授权没落到应用
+  // 进程身份上」「某一级上级目录不可穿越」还是「ACL 条目在但 mask 掐掉了权限」。
+  function logDenial(res) {
+    try {
+      if (!window.console || !console.info) { return; }
+      console.info("[qb-pick] check-dir 失败现场", {
+        errno: res.errno,
+        message: res.message,
+        diag: res.diag || null
+      });
+    } catch (e) {}
+  }
+
+  // 体检入口：能写 → done(true)；不能写 → 说清原因 + 给「去授权」按钮。
+  function ensureWritable(dirPath, done) {
+    checkDir(dirPath).then(function (res) {
+      if (res.ok) {
+        if (lastPick) { lastPick.decision = res.unknown ? "unverified" : "writable"; }
+        done(true);
+        return;
+      }
+      logDenial(res);
+      if (lastPick) { lastPick.diag = res.diag || null; }
+      if (res.errno === "enoent" || res.errno === "notdir") {
+        if (lastPick) { lastPick.decision = "invalid"; lastPick.reason = res.errno; }
+        toast("error", "这个路径用不了：" + probeHint(res));
+        done(false);
+        return;
+      }
+      if (res.errno && res.errno !== "eacces") {
+        // 只读 / 空间满 / I/O 错误：补授权解决不了，别把用户引到授权页白跑一趟
+        if (lastPick) { lastPick.decision = "denied"; lastPick.reason = res.errno; }
+        toast("error", "这个目录不能写入：" + probeHint(res));
+        done(false);
+        return;
+      }
+      if (lastPick) { lastPick.decision = "denied"; lastPick.reason = "unauthorized:" + (res.errno || "unknown"); }
+      offerAuthorize(String(dirPath), res, done);
+    });
+  }
+
+  function offerAuthorize(dirPath, res, done) {
+    var where = isSharedPath(dirPath) ? "共享空间目录" : "目录";
+    var why = probeHint(res);
+    var diag = (res && res.diag) || null;
+    var acl = String((diag && diag.acl) || "");
+    if (diag && diag.blockedAt) {
+      // 授权只覆盖了子目录，路径链上某一级进不去：补这个目录的授权救不回来
+      why += "；上级目录 " + diag.blockedAt + " 对应用不可进入";
+    } else if (acl && /^mask::[r-][^w][x-]$/m.test(acl)) {
+      why += "；目录 ACL 的 mask 没有给写权限";
+    } else if (acl && diag && diag.euid > 0 &&
+        !(new RegExp("^user:" + diag.euid + ":", "m")).test(acl)) {
+      why += "；ACL 里没有应用进程（uid " + diag.euid + "）的条目";
+    } else if (acl && diag && diag.euid > 0) {
+      // ACL 里有本进程的条目、mask 也没掐写位，却还是写不进去：
+      // 多半是授权后进程没重新加载组/权限，重启应用再试
+      why += "；如刚在系统设置里改过授权，请重启应用后再试";
+    }
+    toast("error", where + "还没授权给应用，" + why, {
+      label: "去授权",
+      hold: 15000,
+      onClick: function () {
+        toast("info", "请在系统授权页里确认…");
+        requestAuthorize(dirPath).then(function (granted) {
+          if (granted === null) {
+            var blocked = !!(lastPick && lastPick.reason === "popup-blocked");
+            if (lastPick && !blocked) { lastPick.reason = "authorize-cancelled"; }
+            // 弹窗被拦时用户是照着复制出去的链接在另一个标签页授权的，页面收不到
+            // 回调，只能自己等：轮询写探针，权限一到就回填。
+            if (blocked) { pollWritable(dirPath, done); return; }
+            done(false);
+            return;
+          }
+          if (!granted) {
+            if (lastPick) { lastPick.reason = "authorize-denied"; }
+            var why = lastAuthorizeError && lastAuthorizeError !== "access_denied"
+              ? "：" + lastAuthorizeError : "";
+            toast("error", "没有获得该目录的授权" + why + "，请换一个目录");
+            done(false);
+            return;
+          }
+          // 授权回来必须重测：授权成功 ≠ 真的能写（只读空间、ACL 冲突都会拦住）
+          checkDir(dirPath).then(function (again) {
+            if (again.ok) {
+              if (lastPick) { lastPick.decision = "writable"; lastPick.reason = "authorized"; }
+              toast("success", "已获得授权");
+              done(true);
+              return;
+            }
+            if (lastPick) { lastPick.decision = "denied"; lastPick.reason = "still-denied:" + (again.errno || "unknown"); }
+            toast("error", "授权已完成，但仍写不进这个目录（" + probeHint(again) +
+              "），请换一个目录，或在 系统设置 → 应用 → qBittorrent → 访问权限 中手动授权后再试");
+            done(false);
+          });
+        });
+      }
+    });
+  }
+
+  // 授权在另一个标签页完成时没有回调可等：轮询写探针，权限一到就回填。
+  // 只认「明确的 ok」——探针不可用（unknown）不能当成已授权，否则会把写不进去
+  // 的路径填进输入框。
+  function pollWritable(dirPath, done) {
+    var myPick = lastPick;
+    var deadline = Date.now() + AUTHORIZE_TIMEOUT;
+    var stopped = false;
+    function stop(value) {
+      stopped = true;
+      done(value);
+    }
+    function tick() {
+      if (stopped) { return; }
+      if (myPick && lastPick !== myPick) { stopped = true; return; } // 用户已经改选别的字段
+      checkDir(dirPath).then(function (res) {
+        if (stopped) { return; }
+        if (res.ok && !res.unknown) {
+          if (lastPick) { lastPick.decision = "writable"; lastPick.reason = "authorized"; }
+          toast("success", "已获得授权");
+          stop(true);
+          return;
+        }
+        if (Date.now() > deadline) {
+          if (lastPick) { lastPick.decision = "denied"; lastPick.reason = "authorize-timeout"; }
+          toast("warning", "还没检测到该目录的授权，请确认后在 系统设置 → 应用 → qBittorrent → 访问权限 中检查，再重新选择目录");
+          stop(false);
+          return;
+        }
+        later(tick, 3000);
+      });
+    }
+    toast("info", "授权完成后会自动填入，请稍候…");
+    later(tick, 3000);
   }
 
   /* ======================================================================
@@ -541,6 +980,30 @@
    * ==================================================================== */
 
   function setInputValue(input, value) {
+    writeInput(input, value);
+    // 有些前端在 input/change 里重渲染整个表单，把刚写进去的值刷回去
+    // （qB 的选项面板就是模板重绘），下一帧确认一次；仍不一致就把路径交给
+    // 用户手工粘贴，别让人以为选成功了。
+    later(function () {
+      try {
+        if (samePath(input.value, value)) { return; }
+        debug("input value reverted, re-applying", input.id || input.className);
+        writeInput(input, value);
+        if (!samePath(input.value, value)) {
+          toast("warning", "页面没有接受这个路径，请手动粘贴：" + value, { hold: 12000 });
+        }
+      } catch (e) {}
+    }, 60);
+  }
+
+  // 只比路径本身：有的页面会自动补/去尾部斜杠，不算被改掉
+  function samePath(a, b) {
+    var x = String(a == null ? "" : a).replace(/[\/\\]+$/, "");
+    var y = String(b == null ? "" : b).replace(/[\/\\]+$/, "");
+    return x === y;
+  }
+
+  function writeInput(input, value) {
     try {
       // 走原型上的 setter：部分框架会在实例上拦截 value 属性，直接赋值可能不触发同步。
       var proto = Object.getPrototypeOf(input);
@@ -647,6 +1110,7 @@
         if (ev && ev.stopPropagation) { ev.stopPropagation(); }
       } catch (e) {}
       if (btn.disabled) { return; }
+      input = liveInput(input);
       var request;
       if (mode === "dir") {
         request = { directory: true, title: "选择目录" };
@@ -656,9 +1120,9 @@
         request = { directory: false, title: "选择文件" };
       }
       btn.disabled = true;
-      pick(request).then(function (picked) {
-        btn.disabled = false;
-        if (!picked) { return; }
+      // 真正回填。只有通过下面的写探针（或探针不可用）才会走到这里：
+      // 填一个写不进去的路径，用户要等 qB 报错才知道问题在哪。
+      function commit(picked) {
         if (mode === "file-create") {
           var current = String(input.value || "");
           var base = "";
@@ -679,7 +1143,18 @@
         }
         apply(picked);
         announcePicked(picked);
-      }).catch(function (e) {
+      }
+      // 选到路径后的统一收尾：目录字段校验目录本身，文件字段校验所在目录能不能写
+      function applyPicked(picked) {
+        if (!picked) { btn.disabled = false; return; }
+        var targetDir = mode === "file" ? parentDirOf(picked) : picked;
+        ensureWritable(targetDir, function (ok) {
+          btn.disabled = false;
+          if (!ok) { return; }
+          commit(picked);
+        });
+      }
+      pick(request).then(applyPicked).catch(function (e) {
         btn.disabled = false;
         debug("pick failed", e);
         toast("error", "选择失败，请重试");
@@ -788,6 +1263,25 @@
     } catch (e) {}
   }
 
+  // qB 的选项对话框会整块重绘：我们包装进去的按钮可能活下来，但里的 input 已经
+  // 被换成了新节点。此时闭包里那个 input 已经脱离文档，往里写值页面上当然看不到
+  // （现象就是「选完了设置没变化」）。按 id/class 找回当前活着的那一个。
+  function liveInput(input) {
+    try {
+      if (input && input.isConnected !== false) { return input; }
+      var el = input && input.id ? document.getElementById(input.id) : null;
+      if (el) { return el; }
+      if (input && input.className) {
+        var cls = String(input.className).trim().split(/\s+/).filter(Boolean);
+        if (cls.length) {
+          var list = document.querySelectorAll("input." + cls.join("."));
+          if (list.length === 1) { return list[0]; }
+        }
+      }
+    } catch (e) {}
+    return input;
+  }
+
   function decorateNativeInput(input) {
     try {
       if (!input || input.nodeType !== 1) { return; }
@@ -811,8 +1305,20 @@
       if (!watchedBox && input.hidden) { return; }
       input.setAttribute("data-qb-pick", "1");
       var btn = makeButton(mode, input, function (value) {
-        setInputValue(input, value);
-        closeMenu(input);
+        // 重绘后原 input 可能已脱离文档，写到它身上用户看不到任何变化
+        var target = liveInput(input);
+        setInputValue(target, value);
+        closeMenu(target);
+        // 记录回填结果：区分「没找到字段」「写了但被页面刷回」「写成功」
+        if (lastPick) {
+          lastPick.fill = {
+            id: target.id || "",
+            cls: String(target.className || ""),
+            attached: target.isConnected !== false,
+            want: value,
+            got: String(target.value == null ? "" : target.value)
+          };
+        }
       });
       if (watchedBox) {
         decorateWatchedBox(input, box, btn);
@@ -826,6 +1332,10 @@
   }
 
   function scanNative(root) {
+    // 原生 WebUI（独立标签页）不再提供目录选择：那里没有飞牛宿主桥，
+    // 平台的 pickUserFile 又会直接把已授权目录回给你，挑不了新目录。
+    // 选择器只保留在飞牛桌面窗口（VueTorrent / iframe）里。
+    if (STANDALONE_WEB) { return; }
     try {
       var nodes = (root || document).querySelectorAll(
         "input.pathDirectory,input.pathFile,input[id^='text_watch_'],input[id^='cb_watch_txt_']"
@@ -1142,7 +1652,7 @@
     var appEl = document.getElementById("app");
     var app = appEl && appEl.__vue_app__;
     return {
-      version: "1.0.0",
+      version: PICKER_VERSION,
       iframe: IS_IFRAME,
       hostFrame: HOST_FRAME,
       underGateway: UNDER_GATEWAY,
@@ -1150,6 +1660,17 @@
       hostProbeOk: hostProbe.ok,
       sdk: !!window.__qbSdk,
       sdkReady: !!(window.__qbSdk && window.__qbSdk.ready),
+      authorizeMethod: (function () {
+        try {
+          if (!HOST_FRAME || !window.__qbSdk) { return null; }
+          if (typeof window.__qbSdk.has !== "function") { return null; }
+          if (window.__qbSdk.has("authorizeUserFile")) { return "authorizeUserFile"; }
+          if (window.__qbSdk.has("authorizeSharedFile")) { return "authorizeSharedFile"; }
+        } catch (e) {}
+        return null;
+      })(),
+      lastAuthorizeError: lastAuthorizeError,
+      lastAuthUrl: lastAuthUrl,
       app: !!appEl,
       vueApp: !!app,
       vueRootVNode: !!vueRootVNode(appEl, app),
@@ -1219,6 +1740,8 @@
         var d = diag();
         if (window.console && console.info) {
           console.info("[qb-pick] state", {
+            version: d.version,
+            url: window.location.pathname,
             decorated: d.decorated,
             vFields: d.vFields,
             nativePathInputs: d.nativePathInputs,
@@ -1242,34 +1765,107 @@
    * 7. 对外 API
    * ==================================================================== */
 
-  // 标题栏「选择下载目录」按钮走这里：选择 + 直接写 qBittorrent 配置并刷新。
+  // 设置成功后不整页刷新：在 fnOS 桌面 iframe 里 reload 会把应用打回首页，
+  // 用户正在看的设置页/页签/筛选全部丢失。但只去掉 reload 又会出现另一个观感
+  // 问题——VueTorrent 的 preferences 是启动时拉一次缓存在 Pinia store 里，
+  // 不刷新则「设置 → 下载 → 默认保存路径」和仪表盘的可用空间仍显示旧值，
+  // 用户会以为没设置成功。所以这里直接改写 store 里的 save_path/temp_path：
+  // 设置弹窗是按 preferences.save_path 双向绑定的，改完立刻就能看到新路径，
+  // 且不会像重新 fetch 那样把用户在弹窗里未保存的其他改动冲掉。
+  function vuePiniaStores() {
+    try {
+      var root = document.getElementById("app");
+      var app = root && root.__vue_app__;
+      if (!app) { return null; }
+      var gp = app.config && app.config.globalProperties;
+      if (gp && gp.$pinia && gp.$pinia._s) { return gp.$pinia._s; }
+      // 兜底：pinia 也会挂在 app 的 provides 上
+      var provides = app._context && app._context.provides;
+      if (provides) {
+        for (var k in provides) {
+          try {
+            var v = provides[k];
+            if (v && v._s && typeof v._s.get === "function") { return v._s; }
+          } catch (e) {}
+        }
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function syncPreferences(path) {
+    var stores = vuePiniaStores();
+    if (!stores) { return false; }
+    var st = null;
+    try { st = stores.get("preferences"); } catch (e) {}
+    if (!st || !st.preferences) { return false; }
+    try {
+      st.preferences.save_path = path;
+      if (st.preferences.temp_path_enabled) {
+        st.preferences.temp_path = path.replace(/\/+$/, "") + "/temp";
+      }
+      return true;
+    } catch (e) {
+      debug("syncPreferences failed", e);
+      return false;
+    }
+  }
+
+  // 给 inject.js 的兜底分支复用（那条分支拿不到本文件的闭包）
+  window.__qbSyncSavePathPrefs = syncPreferences;
+
+  function updateDownloadPathUI(path) {
+    var title = "打开下载目录: " + path;
+    try {
+      if (window.parent && window.parent !== window) {
+        var btn = window.parent.document.getElementById("qb-openfolder-btn");
+        if (btn) { btn.title = title; }
+      }
+    } catch (e) {}
+    try {
+      var own = document.getElementById("qb-openfolder-btn");
+      if (own) { own.title = title; }
+    } catch (e) {}
+  }
+
+  // 标题栏「选择下载目录」按钮走这里：选择 + 写探针 + 写 qBittorrent 配置。
+  // 探针在这里尤其重要：默认下载目录写不进去，所有新任务都会失败。
+  function writeSavePath(path) {
+    return window.fetch(PREFIX + "/api/set-save-path", {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Qbt-Token": window.__qbtToken || ""
+      },
+      body: JSON.stringify({ path: path })
+    }).then(function (r) { return r.json(); }).then(function (res) {
+      if (res && res.success) {
+        if (res.applied) {
+          syncPreferences(path);
+          toast("success", "下载目录已设置为：" + path);
+          updateDownloadPathUI(path);
+        } else {
+          toast("success", "配置已保存，请重启应用后生效");
+        }
+      } else {
+        toast("error", "设置失败：" + ((res && res.error) || "未知错误"));
+      }
+      return path;
+    }).catch(function (e) {
+      debug("set-save-path failed", e);
+      toast("error", "设置失败，网络错误");
+      return null;
+    });
+  }
+
   function pickIntoDefault() {
     return pick({ directory: true, title: "选择下载目录", okText: "确认选择" }).then(function (path) {
       if (!path) { return null; }
-      return window.fetch(PREFIX + "/api/set-save-path", {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "X-Qbt-Token": window.__qbtToken || ""
-        },
-        body: JSON.stringify({ path: path })
-      }).then(function (r) { return r.json(); }).then(function (res) {
-        if (res && res.success) {
-          if (res.applied) {
-            toast("success", "下载目录已设置为：" + path);
-            try { sessionStorage.setItem("qbSavePathChanged", "1"); } catch (e) {}
-            setTimeout(function () { window.location.reload(); }, 1200);
-          } else {
-            toast("success", "配置已保存，请重启应用后生效");
-          }
-        } else {
-          toast("error", "设置失败：" + ((res && res.error) || "未知错误"));
-        }
-        return path;
-      }).catch(function (e) {
-        debug("set-save-path failed", e);
-        toast("error", "设置失败，网络错误");
-        return null;
+      return new Promise(function (resolve) {
+        ensureWritable(path, function (ok) {
+          if (!ok) { resolve(null); return; }
+          resolve(writeSavePath(path));
+        });
       });
     });
   }
@@ -1280,6 +1876,10 @@
     open: function (method, params, options) {
       var state = randomState();
       var url = buildAuthURL(method, params, state);
+      if (!url) {
+        // authorize-* 缺 path：不发一个必然无效的 URL，直接把原因抛给调用方
+        return Promise.reject(new Error("authorize-* 需要 path"));
+      }
       var opts = options || {};
       var target = opts.target || "_blank";
       try {
@@ -1297,9 +1897,13 @@
     pickDirectory: function (o) { o = o || {}; o.directory = true; return pick(o); },
     pickFile: function (o) { o = o || {}; o.directory = false; return pick(o); },
     pickIntoDefault: pickIntoDefault,
+    // 控制台排查用：checkDir 看探针结论，authorize 手动补授权
+    checkDir: checkDir,
+    authorize: requestAuthorize,
+    isSharedPath: isSharedPath,
     refresh: function () { scanNative(document); walkVueTorrent(); },
     diag: diag,
-    version: "1.0.0"
+    version: PICKER_VERSION
   };
 
   // 有这一行说明注入脚本确实跑起来了（每个 frame 一行，排查时很好认）
