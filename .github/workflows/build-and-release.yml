@@ -80,6 +80,7 @@ jobs:
         run: |
           set -e
           cd gateway
+          gofmt -d api.go core.go
           gofmt -l . | tee /tmp/gofmt.out
           if [ -s /tmp/gofmt.out ]; then
             echo "::error::以下 Go 文件未 gofmt："
