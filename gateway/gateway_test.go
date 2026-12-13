@@ -364,6 +364,24 @@ func TestInjectScriptNativeDialogNoNewWindow(t *testing.T) {
 	}
 }
 
+// TestInjectScriptMainPageOnlySideEffects 锁住「只在主界面做的事」：
+// 对话框 iframe 连不上 fnOS 宿主，也没有全局状态要维护，不该各自请求下载目录、
+// 每 10 秒拉一遍任务列表、或者往父页面发 penpal syn。
+func TestInjectScriptMainPageOnlySideEffects(t *testing.T) {
+	gw := newTestGW(t, "http://127.0.0.1:1", "")
+	script := string(gw.injectScript())
+
+	for _, want := range []string{
+		`if(_qBIsMainDoc()){fetch(P+"/api/download-path"`,
+		`if(_qBIsMainDoc()){setTimeout(_qBUpdateTitle,3000);setInterval(_qBUpdateTitle,10000);}`,
+		`if(_qBIsMainDoc()){setTimeout(function(){sdk.connect();},0);}`,
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("主界面专属副作用未加主文档判断: %q", want)
+		}
+	}
+}
+
 // ---------------------------------------------------------------------------
 // 静态缓存
 // ---------------------------------------------------------------------------
