@@ -67,8 +67,8 @@ type Gateway struct {
 	// 代理自有 /api 端点的调用凭证，每次进程启动随机生成并随页面下发。
 	apiToken string
 
-	mcp     *MCPSupervisor
-	trim    *TrimClient
+	mcp  *MCPSupervisor
+	trim *TrimClient
 
 	// 注入脚本缓存：首次请求时构建，之后只读。
 	injectMu sync.Mutex
