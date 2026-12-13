@@ -26,12 +26,12 @@ import (
 
 // ownedAPIs 是 handleAPI 唯一下接管的端点集合。
 var ownedAPIs = map[string]bool{
-	"/api/download-path":   true,
-	"/api/set-save-path":   true,
-	"/api/convert-path":    true,
-	"/api/check-dir":       true,
-	"/api/mcp/config":      true,
-	"/api/mcp/key/rotate":  true,
+	"/api/download-path":  true,
+	"/api/set-save-path":  true,
+	"/api/convert-path":   true,
+	"/api/check-dir":      true,
+	"/api/mcp/config":     true,
+	"/api/mcp/key/rotate": true,
 }
 
 // bodyConsumingAPIs 会自己把请求体读掉；其余 POST 端点不读 body 就直接回复，
