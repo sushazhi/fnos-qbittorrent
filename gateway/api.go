@@ -32,10 +32,6 @@ var ownedAPIs = map[string]bool{
 	"/api/check-dir":       true,
 	"/api/mcp/config":      true,
 	"/api/mcp/key/rotate":  true,
-	"/api/update/check":    true,
-	"/api/update/install":  true,
-	"/api/update/status":   true,
-	"/api/update/download": true,
 }
 
 // bodyConsumingAPIs 会自己把请求体读掉；其余 POST 端点不读 body 就直接回复，
@@ -103,16 +99,6 @@ type mcpKeyResp struct {
 	APIKey  string `json:"apiKey"`
 }
 
-type updateInstallResp struct {
-	Success bool   `json:"success"`
-	Message string `json:"message"`
-}
-
-// updateStatusResp 把状态结构直接展开在顶层（Python 用 {"success": True, **status}）。
-type updateStatusResp struct {
-	Success bool `json:"success"`
-	UpdateStatus
-}
 
 // ---------------------------------------------------------------------------
 // 入口
@@ -123,9 +109,7 @@ func (gw *Gateway) handleAPI(w http.ResponseWriter, r *http.Request, rawPath str
 	if !ownedAPIs[rawPath] {
 		return false
 	}
-	// 更新包下载走 <a download> 普通导航，无法携带自定义头，只校验来源
-	needToken := rawPath != "/api/update/download"
-	if !gw.apiGuardOK(r, needToken) {
+	if !gw.apiGuardOK(r, true) {
 		// Python 这里显式 close_connection。Go 的服务器会在响应后自动排空
 		// 未被读走的请求体（最多若干 KB 后断开），残留字节不会被当成下一个请求，
 		// 因此只需带 Connection: close 表达同样意图。
@@ -155,14 +139,6 @@ func (gw *Gateway) handleAPI(w http.ResponseWriter, r *http.Request, rawPath str
 			return false
 		}
 		gw.handleMCPKeyRotate(w)
-	case "/api/update/check":
-		gw.handleUpdateCheck(w)
-	case "/api/update/install":
-		gw.handleUpdateInstall(w, r)
-	case "/api/update/status":
-		writeJSON(w, http.StatusOK, updateStatusResp{Success: true, UpdateStatus: gw.updater.Status()})
-	case "/api/update/download":
-		gw.handleUpdateDownload(w)
 	}
 	return true
 }
@@ -846,60 +822,3 @@ func (gw *Gateway) handleMCPKeyRotate(w http.ResponseWriter) {
 		fmt.Sprintf("轮换失败 (HTTP %d)，需要 qBittorrent 5.2+ 且应用正在运行", status))
 }
 
-// ---------------------------------------------------------------------------
-// /api/update/*
-// ---------------------------------------------------------------------------
-
-func (gw *Gateway) handleUpdateCheck(w http.ResponseWriter) {
-	res, err := gw.updater.Check()
-	if err != nil {
-		logf("update/check failed: %v", err)
-		writeAPIError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	writeJSON(w, http.StatusOK, res)
-}
-
-func (gw *Gateway) handleUpdateInstall(w http.ResponseWriter, r *http.Request) {
-	if r.Method != http.MethodPost {
-		writeAPIError(w, http.StatusMethodNotAllowed, "Method not allowed")
-		return
-	}
-	switch err := gw.updater.StartInstall(); {
-	case err == nil:
-		writeJSON(w, http.StatusOK, updateInstallResp{Success: true, Message: "开始下载更新"})
-	case errors.Is(err, errUpdateBusy):
-		writeAPIError(w, http.StatusConflict, err.Error())
-	case errors.Is(err, errNoPackage):
-		writeAPIError(w, http.StatusBadRequest, err.Error())
-	default:
-		logf("update/install failed: %v", err)
-		writeAPIError(w, http.StatusInternalServerError, err.Error())
-	}
-}
-
-func (gw *Gateway) handleUpdateDownload(w http.ResponseWriter) {
-	pkgPath := gw.updater.PackagePath()
-	fi, statErr := os.Stat(pkgPath)
-	if statErr != nil || fi.IsDir() {
-		writeAPIError(w, http.StatusNotFound, "更新包不存在，请先点击一键更新")
-		return
-	}
-	f, err := os.Open(pkgPath)
-	if err != nil {
-		logf("打开更新包失败: %v", err)
-		writeAPIError(w, http.StatusNotFound, "更新包不存在，请先点击一键更新")
-		return
-	}
-	defer f.Close()
-
-	// Python 版同样不加引号：文件名来自 GitHub 资产名，已是安全字符集
-	w.Header().Set("Content-Type", "application/octet-stream")
-	w.Header().Set("Content-Disposition", "attachment; filename="+gw.updater.PackageName())
-	w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
-	w.WriteHeader(http.StatusOK)
-	// 头部已发出，之后出错只能记日志（无法再改响应）
-	if _, err := io.CopyBuffer(w, f, make([]byte, 64<<10)); err != nil {
-		logf("发送更新包中断: %v", err)
-	}
-}
