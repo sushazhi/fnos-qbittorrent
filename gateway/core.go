@@ -36,9 +36,6 @@ const (
 	trimSocketPath = "/var/run/trim_open_gateway_apiscope.socket"
 )
 
-var (
-)
-
 // Gateway 聚合代理进程的全部运行期状态。
 //
 // 并发约定：Gateway 会被多个连接 goroutine 同时访问，所有可变字段必须由
