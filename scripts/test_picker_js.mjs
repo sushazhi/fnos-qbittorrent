@@ -95,20 +95,14 @@ function check(name, cond, detail) {
 
 function makeDom(html, opts = {}) {
   const url = opts.url || 'http://nas.local' + PREFIX + '/';
-  // picker.js 在原生独立标签页会主动禁用选择器；测试必须模拟 fnOS 桌面宿主中的 iframe。
-  // 父页面放在网关外，子页面使用网关 URL，从而覆盖真实 HOST_FRAME 分支。
-  const dom = new JSDOM('<!doctype html><html><body></body></html>', {
-    url: 'http://nas.local/desktop',
-    runScripts: 'outside-only',
-    pretendToBeVisual: true
+  const dom = new JSDOM(html, { url, runScripts: 'outside-only', pretendToBeVisual: true });
+  const win = dom.window;
+  // JSDOM 默认把测试页当作独立标签页；伪造桌面宿主 iframe 的窗口关系。
+  Object.defineProperty(win, 'top', { configurable: true, value: {} });
+  Object.defineProperty(win, 'parent', {
+    configurable: true,
+    value: { location: { pathname: '/desktop' } }
   });
-  const frame = dom.window.document.createElement('iframe');
-  dom.window.document.body.appendChild(frame);
-  const win = frame.contentWindow;
-  win.document.open();
-  win.document.write(html);
-  win.document.close();
-  win.history.replaceState({}, '', url);
   win.__opened = [];
   win.__fetches = [];
   win.__probed = [];
@@ -139,7 +133,7 @@ function makeDom(html, opts = {}) {
   win.__qbtToken = 'test-token';
   if (opts.beforeEval) opts.beforeEval(win);
   win.eval(pickerCode);
-  return { window: win, close: () => dom.window.close() };
+  return dom;
 }
 
 const tick = (ms = 30) => new Promise((r) => setTimeout(r, ms));
