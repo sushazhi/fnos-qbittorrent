@@ -330,23 +330,31 @@ console.log('\n[3] VueTorrent 组件树装饰与 emit 回填');
     type: { __name: 'ServerPathField' },
     props: { 'history-key': 'TORRENT_PATH', title: '默认保存路径' },
     el: dirField,
-    component: { emit(ev, v) { win.__emitted = [ev, v]; } },
+    component: { vnode: { props: { 'onUpdate:modelValue': true } }, emit(ev, v) { win.__emitted = [ev, v]; } },
     children: null,
   };
   const fileVNode = {
     type: { __name: 'ServerPathField' },
     props: { 'history-key': 'TORRENT_PATH', rules: [(e) => !e || e.endsWith('.torrent')] },
     el: fileField,
-    component: { emit(ev, v) { win.__emittedFile = [ev, v]; } },
+    component: { vnode: { props: { 'onUpdate:modelValue': true } }, emit(ev, v) { win.__emittedFile = [ev, v]; } },
     children: null,
   };
   // 「移动种子」：MoveTorrentDialog 里是普通 HistoryField（带 history-key），必须靠祖先识别
+  const noListenerField = makeField();
+  const noListenerVNode = {
+    type: { __name: 'ServerPathField' },
+    props: { 'history-key': 'TORRENT_PATH', title: '无模型监听器路径' },
+    el: noListenerField,
+    component: { emit() { win.__unexpectedEmit = true; } },
+    children: null,
+  };
   const moveField = makeField();
   const moveHistoryVNode = {
     type: { __name: 'HistoryField' },
     props: { 'history-key': 'TORRENT_PATH', label: '新路径' },
     el: moveField,
-    component: { emit(ev, v) { win.__emittedMove = [ev, v]; } },
+    component: { vnode: { props: { 'onUpdate:modelValue': true } }, emit(ev, v) { win.__emittedMove = [ev, v]; } },
     children: null,
   };
   const moveDialogVNode = {
@@ -369,7 +377,7 @@ console.log('\n[3] VueTorrent 组件树装饰与 emit 回填');
   const appEl = doc.getElementById('app');
   appEl._vnode = {
     type: { name: 'Root' }, props: null, el: appEl,
-    children: [dirVNode, fileVNode, moveDialogVNode, searchVNode], component: null,
+    children: [dirVNode, fileVNode, noListenerVNode, moveDialogVNode, searchVNode], component: null,
   };
   appEl.__vue_app__ = { _instance: null, _container: appEl };
   win.__qbPick.refresh();
@@ -397,6 +405,12 @@ console.log('\n[3] VueTorrent 组件树装饰与 emit 回填');
     !!win.__emitted && win.__emitted[0] === 'update:modelValue' && win.__emitted[1] === '/vol1/1000/movies',
     JSON.stringify(win.__emitted));
 
+  clickButton(noListenerField.querySelector('input'));
+  deliver(win, authState(win.__opened[win.__opened.length - 1].href), ['/vol1/1000/no-listener']);
+  await tick();
+  check('没有 update:modelValue 监听器时不误报 emit 成功并回退输入框',
+    !win.__unexpectedEmit && noListenerField.querySelector('input').value === '/vol1/1000/no-listener',
+    noListenerField.querySelector('input').value);
   clickButton(fileField.querySelector('input'));
   deliver(win, authState(win.__opened[win.__opened.length - 1].href), ['/vol1/1000/torrents']);
   await tick();
