@@ -690,3 +690,27 @@ func TestConcurrencyCap(t *testing.T) {
 		t.Fatal("503 必须带 Connection: close")
 	}
 }
+
+func TestChunkedMCPRequest(t *testing.T) {
+	resetState(t)
+	_, ts := newTestServer(t)
+	req, err := http.NewRequest(http.MethodPost, ts.URL+"/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.ContentLength = -1
+	req.TransferEncoding = []string{"chunked"}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"result":{}`) {
+		t.Fatalf("chunked MCP request rejected: status=%d body=%s", resp.StatusCode, body)
+	}
+}
