@@ -289,13 +289,19 @@ func TestTorrentsActions(t *testing.T) {
 	resetState(t)
 	paths = nil
 	stubQBT(t, func(_, path string) (int, any) { paths = append(paths, path); return 200, "Ok." })
-	// 缺省 hashes 等价于 "all"（与 Python 的 str(hashes or "all") 一致）
-	if _, isErr := toolStopTorrents(map[string]any{}); isErr {
-		t.Fatalf("缺省 hashes 应等价 all")
+	// 未显式指定 hashes 时必须拒绝，不能把遗漏参数解释为「操作全部任务」。
+	if text, isErr := toolStopTorrents(map[string]any{}); !isErr || !strings.Contains(text, "缺少参数 hashes") {
+		t.Fatalf("缺少 hashes = %q", text)
 	}
-	// 空数组才算缺参数
-	if text, isErr := toolStopTorrents(map[string]any{"hashes": []any{}}); !isErr || !strings.Contains(text, "缺少参数 hashes") {
+	if text, isErr := toolStopTorrents(map[string]any{"hashes": []any{}}); !isErr || !strings.Contains(text, "不能为空") {
 		t.Fatalf("空 hashes = %q", text)
+	}
+	if text, isErr := toolStopTorrents(map[string]any{"hashes": []any{"aa", 7}}); !isErr || !strings.Contains(text, "必须是字符串") {
+		t.Fatalf("混合类型 hashes = %q", text)
+	}
+	// 只有明确传入 all 才允许全量操作。
+	if _, isErr := toolStopTorrents(map[string]any{"hashes": "all"}); isErr {
+		t.Fatalf("显式 hashes=all 应保留兼容性")
 	}
 }
 
