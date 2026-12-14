@@ -78,23 +78,32 @@ if [ -d "$BACKUP_DIR" ] && [ -n "$(ls -A "$BACKUP_DIR" 2>/dev/null)" ]; then
 fi
 
 if [ "$BACKUP_EXISTS" = true ]; then
-    # 有备份：直接恢复数据（覆盖新安装的默认配置）
+    # 先恢复到同一数据卷的暂存目录并确认完整复制，再触碰现有数据。
+    # 任何复制失败都保留共享备份，禁止「部分恢复后删除唯一备份」。
     echo "正在从备份恢复数据..."
     mkdir -p "$DATA_DIR"
-    # 清空现有内容（含隐藏项），避免新安装的默认配置混入用户数据
-    find "$DATA_DIR" -mindepth 1 -maxdepth 1 ! -name '.locks' -exec rm -rf {} + 2>/dev/null || true
-    if cp -a "$BACKUP_DIR"/. "$DATA_DIR"/ 2>/dev/null; then
-        echo "数据已从共享备份成功恢复"
-    else
-        # cp 返回非 0 不代表完全失败，逐项确认关键文件
-        if [ -f "${DATA_DIR}/qBittorrent/config/qBittorrent.conf" ]; then
-            echo "数据已从共享备份恢复（部分文件拷贝告警）"
-        else
-            echo "错误：数据恢复失败，配置文件未到位" > "$TRIM_TEMP_LOGFILE"
-            echo "错误：数据恢复失败"
-            exit 1
-        fi
+    RESTORE_STAGE="$(mktemp -d "${DATA_DIR}.restore.XXXXXX")" || {
+        echo "错误：无法创建恢复暂存目录，备份已保留" > "$TRIM_TEMP_LOGFILE"
+        exit 1
+    }
+    if ! cp -a "$BACKUP_DIR"/. "$RESTORE_STAGE"/ 2>/dev/null; then
+        rm -rf "$RESTORE_STAGE"
+        echo "错误：备份复制到暂存目录失败，原数据和备份均已保留" > "$TRIM_TEMP_LOGFILE"
+        exit 1
     fi
+    # 清空旧内容，保留生命周期锁目录及恢复暂存目录。
+    if ! find "$DATA_DIR" -mindepth 1 -maxdepth 1 ! -name ".locks" ! -name "$(basename "$RESTORE_STAGE")" -exec rm -rf {} +; then
+        rm -rf "$RESTORE_STAGE"
+        echo "错误：清理旧数据失败，备份已保留" > "$TRIM_TEMP_LOGFILE"
+        exit 1
+    fi
+    if ! cp -a "$RESTORE_STAGE"/. "$DATA_DIR"/ 2>/dev/null; then
+        rm -rf "$RESTORE_STAGE"
+        echo "错误：暂存数据写回失败，共享备份已保留，可重试恢复" > "$TRIM_TEMP_LOGFILE"
+        exit 1
+    fi
+    rm -rf "$RESTORE_STAGE"
+    echo "数据已从共享备份完整恢复"
 
     # 还原权限：备份时为了可读临时改为 700/600，恢复后回到正常值，
     # qBittorrent 首次启动会自行把 config 目录收紧到 000。
@@ -102,9 +111,12 @@ if [ "$BACKUP_EXISTS" = true ]; then
     find "$DATA_DIR/qBittorrent" -type d -exec chmod 750 {} \; 2>/dev/null || true
     find "$DATA_DIR/qBittorrent" -type f -exec chmod 640 {} \; 2>/dev/null || true
 
-    # 删除备份
-    rm -rf "$BACKUP_DIR"
-    echo "备份已清理"
+    # 仅在恢复复制成功后清理备份；清理失败不影响已恢复数据。
+    if rm -rf "$BACKUP_DIR"; then
+        echo "备份已清理"
+    else
+        echo "警告：数据已恢复，但备份清理失败，保留备份目录供人工检查"
+    fi
 fi
 
 # 权限自愈：cp -a 会把备份里的 ACL 一起搬回来，其中可能带有
