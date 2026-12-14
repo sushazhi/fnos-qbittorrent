@@ -1423,7 +1423,7 @@
       var btn = makeButton(mode, input, function (value) {
         // 首选组件 emit：直接走 v-model，中文路径/特殊字符都不会被鼠标事件干扰。
         var emitted = false;
-        if (component && typeof component.emit === "function") {
+        if (component && typeof component.emit === "function" && hasVueModelListener(component)) {
           try {
             component.emit("update:modelValue", value);
             emitted = true;
@@ -1501,6 +1501,17 @@
 
   // 从 Vue 组件树中找到实际拥有这个输入字段的组件实例。
   // DOM 兜底不能只派发 input/change：Vuetify combobox 的 search 与 v-model 是两套状态。
+  // Vue emit() without a parent update:modelValue listener can still return normally.
+  // Only treat emit as a valid v-model channel when the vnode registers that listener.
+  function hasVueModelListener(component) {
+    try {
+      var props = component && component.vnode && component.vnode.props;
+      var listener = props && props["onUpdate:modelValue"];
+      return typeof listener === "function" || Object.prototype.toString.call(listener) === "[object Array]";
+    } catch (e) {
+      return false;
+    }
+  }
   function findVueModelComponent(target) {
     try {
       var appEl = document.getElementById("app");
@@ -1514,7 +1525,7 @@
         if (!node || typeof node !== "object" || depth > 120 || seen.indexOf(node) >= 0) { return; }
         seen.push(node);
         var el = node.el;
-        if (node.component && el && el.nodeType === 1) {
+        if (node.component && hasVueModelListener(node.component) && el && el.nodeType === 1) {
           try {
             if (el === target || (el.contains && el.contains(target))) {
               var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
