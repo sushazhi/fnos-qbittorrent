@@ -1432,6 +1432,9 @@
           }
         }
         if (!emitted) { setInputValue(input, value); }
+        // 「将 .torrent 文件复制到」对应 VueTorrent 的 export_dir。
+        // DOM 回填只改输入框时，显式同步 Pinia，确保 Settings.save() 提交新路径。
+        syncTorrentExportDir(el, value);
         closeMenu(input);
       });
 
@@ -1499,6 +1502,23 @@
     return false;
   }
 
+  // VueTorrent「将 .torrent 文件复制到」绑定的是 preferences.export_dir。
+  // 当字段只能通过 DOM 标签兜底识别时，input/change 事件可能只更新 combobox
+  // 的搜索文本；直接同步 Pinia，避免点击设置保存后旧 export_dir 覆盖新路径。
+  function syncTorrentExportDir(field, value) {
+    try {
+      if (!TORRENT_COPY_RE.test(fieldLabel(field))) { return false; }
+      var stores = vuePiniaStores();
+      var st = stores && stores.get("preferences");
+      if (!st || !st.preferences) { return false; }
+      st.preferences.export_dir = value;
+      return true;
+    } catch (e) {
+      debug("sync torrent export dir failed", e);
+      return false;
+    }
+  }
+
   // 一个字段是不是「路径输入框」：下拉框直接排除，再看标签/值。
   function isPathLikeField(field, input) {
     if (isSelectLike(field, input)) { return false; }
@@ -1522,6 +1542,8 @@
   function decorateVueFieldDom(root, field, input, mode) {
     var btn = makeButton(mode, input, function (value) {
       setInputValue(input, value);
+      // 标签兜底路径没有 ServerPathField vnode，同样需要更新保存所用的 Pinia 状态。
+      syncTorrentExportDir(root, value);
       closeMenu(input);
     });
     var appendInner = field.querySelector(".v-field__append-inner");
