@@ -1432,9 +1432,6 @@
           }
         }
         if (!emitted) { setInputValue(input, value); }
-        // 「将 .torrent 文件复制到」对应 VueTorrent 的 export_dir。
-        // DOM 回填只改输入框时，显式同步 Pinia，确保 Settings.save() 提交新路径。
-        syncTorrentExportDir(el, value);
         closeMenu(input);
       });
 
@@ -1502,21 +1499,58 @@
     return false;
   }
 
-  // VueTorrent「将 .torrent 文件复制到」绑定的是 preferences.export_dir。
-  // 当字段只能通过 DOM 标签兜底识别时，input/change 事件可能只更新 combobox
-  // 的搜索文本；直接同步 Pinia，避免点击设置保存后旧 export_dir 覆盖新路径。
-  function syncTorrentExportDir(field, value) {
+  // 从 Vue 组件树中找到实际拥有这个输入字段的组件实例。
+  // DOM 兜底不能只派发 input/change：Vuetify combobox 的 search 与 v-model 是两套状态。
+  function findVueModelComponent(target) {
     try {
-      if (!TORRENT_COPY_RE.test(fieldLabel(field))) { return false; }
-      var stores = vuePiniaStores();
-      var st = stores && stores.get("preferences");
-      if (!st || !st.preferences) { return false; }
-      st.preferences.export_dir = value;
-      return true;
+      var appEl = document.getElementById("app");
+      var app = appEl && appEl.__vue_app__;
+      var root = vueRootVNode(appEl, app);
+      if (!root || !target) { return null; }
+      var best = null;
+      var bestArea = Infinity;
+      var seen = [];
+      function visit(node, depth) {
+        if (!node || typeof node !== "object" || depth > 120 || seen.indexOf(node) >= 0) { return; }
+        seen.push(node);
+        var el = node.el;
+        if (node.component && el && el.nodeType === 1) {
+          try {
+            if (el === target || (el.contains && el.contains(target))) {
+              var rect = el.getBoundingClientRect ? el.getBoundingClientRect() : null;
+              var area = rect ? rect.width * rect.height : (el === target ? 0 : Infinity);
+              if (el === target) { area = 0; }
+              if (area < bestArea) { bestArea = area; best = node.component; }
+            }
+          } catch (e) {}
+        }
+        var children = node.children;
+        if (Object.prototype.toString.call(children) === "[object Array]") {
+          for (var i = 0; i < children.length; i++) { visit(children[i], depth + 1); }
+        } else if (children && typeof children === "object") {
+          for (var k in children) { try { visit(children[k], depth + 1); } catch (e) {} }
+        }
+        if (node.component) { visit(node.component.subTree, depth + 1); }
+        if (node.suspense) { visit(node.suspense.activeBranch, depth + 1); }
+        if (Object.prototype.toString.call(node.dynamicChildren) === "[object Array]") {
+          for (var j = 0; j < node.dynamicChildren.length; j++) { visit(node.dynamicChildren[j], depth + 1); }
+        }
+      }
+      visit(root, 0);
+      return best;
     } catch (e) {
-      debug("sync torrent export dir failed", e);
-      return false;
+      debug("find Vue model component failed", e);
+      return null;
     }
+  }
+
+  function updateVueModelValue(target, value) {
+    var component = findVueModelComponent(target);
+    if (component && typeof component.emit === "function") {
+      try { component.emit("update:modelValue", value); return true; }
+      catch (e) { debug("Vue model update failed", e); }
+    }
+    return false;
   }
 
   // 一个字段是不是「路径输入框」：下拉框直接排除，再看标签/值。
@@ -1541,9 +1575,8 @@
 
   function decorateVueFieldDom(root, field, input, mode) {
     var btn = makeButton(mode, input, function (value) {
-      setInputValue(input, value);
-      // 标签兜底路径没有 ServerPathField vnode，同样需要更新保存所用的 Pinia 状态。
-      syncTorrentExportDir(root, value);
+      // 优先更新真正的 Vue v-model；无法定位组件时才退回 DOM 事件。
+      if (!updateVueModelValue(root, value)) { setInputValue(input, value); }
       closeMenu(input);
     });
     var appendInner = field.querySelector(".v-field__append-inner");
