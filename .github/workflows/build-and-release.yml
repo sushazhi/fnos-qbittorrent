@@ -160,7 +160,10 @@ jobs:
           echo "本地回归测试全部通过"
 
       - name: Fetch latest qBittorrent-nox release
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           QBT_API="https://api.github.com/repos/userdocs/qbittorrent-nox-static/releases?per_page=100"
 
           # 优先使用调用方显式指定的 tag（每月同步工作流会传入它解析出的上游 tag），
@@ -169,21 +172,33 @@ jobs:
           QBT_RELEASE_TAG="${{ inputs.qbt_release_tag }}"
 
           if [ -z "$QBT_RELEASE_TAG" ]; then
-            # tag 形如 release-<qbt>_v<libtorrent>：字段1=release-<qbt>，字段2=v<libtorrent>
-            # 两个字段都按版本序排序，取最高的一条，避免选中旧 libtorrent 的重建版本
-            QBT_RELEASE_TAG=$(curl -fsSL "$QBT_API" \
-              | grep '"tag_name"' \
-              | sed -E 's/.*"tag_name"[[:space:]]*:[[:space:]]*"([^"]+)".*/\1/' \
-              | grep -E "^release-${QBT_VER//./\\.}_v[0-9]+(\.[0-9]+)*$" \
-              | sort -t_ -k1,1V -k2,2V \
-              | tail -1)
+            # 使用 Actions 自带 token，避免匿名 GitHub API 请求触发低额度/限流 403。
+            # jq 直接解析 JSON；API 请求失败时明确报错，不再误报「没有对应版本」。
+            RELEASES_JSON="$(curl --retry 3 --retry-all-errors --retry-delay 2 \
+              -fsSL \
+              -H "Accept: application/vnd.github+json" \
+              -H "Authorization: Bearer ${GH_TOKEN}" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "$QBT_API")" || {
+                echo "::error::获取 qBittorrent-nox Release 列表失败（GitHub API 请求失败）"
+                exit 1
+              }
+
+            QBT_RELEASE_TAG="$(printf '%s' "$RELEASES_JSON" | jq -r --arg prefix "release-${QBT_VER}_v" '
+              [ .[]?.tag_name
+                | select(type == "string")
+                | select(test("^" + $prefix + "[0-9]+(\\.[0-9]+)*$"))
+              ]
+              | sort_by(split("_v")[1] | split(".") | map(tonumber))
+              | last // empty
+            ')"
           fi
 
           if [ -z "$QBT_RELEASE_TAG" ]; then
-            echo "ERROR: No qBittorrent-nox release found for version ${QBT_VER}"
+            echo "::error::上游 Release 列表可正常读取，但未找到 qBittorrent ${QBT_VER} 对应的静态构建"
             exit 1
           fi
-          echo "QBT_RELEASE_TAG=${QBT_RELEASE_TAG}" >> $GITHUB_ENV
+          echo "QBT_RELEASE_TAG=${QBT_RELEASE_TAG}" >> "$GITHUB_ENV"
           echo "qBittorrent-nox release: ${QBT_RELEASE_TAG}"
 
       - name: Download qBittorrent static binary
