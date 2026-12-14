@@ -24,7 +24,6 @@
 | 📁 **文件管理** | 顺序下载、选择性下载、文件优先级 |
 | 📂 **目录选择** | VueTorrent（飞牛桌面窗口）里的目录/文件路径输入框一键调用 fnOS 文件夹选择器（含语义路径提示）；原生 WebUI 不提供该按钮，直接手输路径 |
 | 🛡️ **IP过滤** | 支持IP过滤列表和加密协议 |
-| 🔔 **更新检测** | 自动检测GitHub最新版本，VueTorrent与原生WebUI均支持，按架构匹配 |
 | 🔄 **动态端口** | WebUI改端口后代理自动跟随，无需重启 |
 | 🤖 **MCP AI 接入** | 内置 MCP Server，DeepSeek Harness / Hermes / QwenPaw / OpenClaw 等 AI 客户端可直接管理下载任务 |
 

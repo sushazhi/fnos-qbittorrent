@@ -26,7 +26,7 @@ func runGateway(sockPath, host string, port int, configPath string) error {
 		return errors.New("empty socket path")
 	}
 
-	// newGateway 已经在 core.go 里装配好 static/trim/updater/mcp，这里只发布实例
+	// newGateway 已经在 core.go 里装配好 static/trim/mcp，这里只发布实例
 	gw := newGateway(sockPath, host, port, configPath)
 	g = gw
 

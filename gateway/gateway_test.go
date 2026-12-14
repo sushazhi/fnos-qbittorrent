@@ -593,17 +593,7 @@ func TestServeHTTPUpstreamDown(t *testing.T) {
 // 自有 API
 // ---------------------------------------------------------------------------
 
-func TestUpdateEndpointsAreNotOwned(t *testing.T) {
-	for _, path := range []string{
-		"/api/update/check",
-		"/api/update/install",
-		"/api/update/status",
-		"/api/update/download",
-	} {
-		if ownedAPIs[path] {
-			t.Errorf("self-update endpoint %q is still intercepted by the gateway", path)
-		}
-	}
+func TestOwnedAPIs(t *testing.T) {
 	for _, path := range []string{"/api/download-path", "/api/mcp/config"} {
 		if !ownedAPIs[path] {
 			t.Errorf("application API endpoint %q must remain owned by the gateway", path)
