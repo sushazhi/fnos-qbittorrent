@@ -159,6 +159,14 @@ jobs:
           done
           echo "本地回归测试全部通过"
 
+      - name: Run picker and lifecycle lock regression tests
+        run: |
+          set -euo pipefail
+          # jsdom 是选择器测试的固定 CI 依赖；PICKER_TEST_REQUIRE 防止缺依赖时静默跳过。
+          npm install --prefix /tmp/qb-picker --no-save --no-package-lock jsdom@26.1.0
+          NODE_PATH=/tmp/qb-picker/node_modules PICKER_TEST_REQUIRE=1 node scripts/test_picker_js.mjs
+          bash scripts/test_upgrade_lock.sh
+
       - name: Fetch latest qBittorrent-nox release
         env:
           GH_TOKEN: ${{ github.token }}
