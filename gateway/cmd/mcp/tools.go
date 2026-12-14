@@ -321,6 +321,50 @@ func argStringSlice(args map[string]any, key string) []string {
 	return nil
 }
 
+// strictStringSlice 严格解析字符串数组，拒绝静默丢弃错误类型的成员。
+func strictStringSlice(args map[string]any, key string, allowAll bool) ([]string, string) {
+	raw, exists := args[key]
+	if !exists || raw == nil {
+		return nil, "缺少参数 " + key
+	}
+	var values []string
+	switch v := raw.(type) {
+	case string:
+		values = []string{v}
+	case []string:
+		values = append([]string(nil), v...)
+	case []any:
+		values = make([]string, 0, len(v))
+		for i, item := range v {
+			s, ok := item.(string)
+			if !ok {
+				return nil, fmt.Sprintf("参数 %s[%d] 必须是字符串", key, i)
+			}
+			values = append(values, s)
+		}
+	default:
+		return nil, "参数 " + key + " 必须是字符串数组"
+	}
+	if len(values) == 0 {
+		return nil, "参数 " + key + " 不能为空"
+	}
+	for i := range values {
+		values[i] = strings.TrimSpace(values[i])
+		if values[i] == "" {
+			return nil, fmt.Sprintf("参数 %s[%d] 不能为空", key, i)
+		}
+	}
+	if allowAll && len(values) == 1 && strings.EqualFold(values[0], "all") {
+		return []string{"all"}, ""
+	}
+	for _, value := range values {
+		if strings.EqualFold(value, "all") {
+			return nil, "参数 " + key + " 中的 all 必须单独使用"
+		}
+	}
+	return values, ""
+}
+
 // cleanHashes 去掉空串与首尾空格，保持原顺序。
 func cleanHashes(in []string) []string {
 	out := make([]string, 0, len(in))
@@ -469,9 +513,9 @@ func toolTorrentDetail(args map[string]any) (string, bool) {
 }
 
 func toolAddTorrent(args map[string]any) (string, bool) {
-	urls := cleanHashes(argStringSlice(args, "urls"))
-	if len(urls) == 0 {
-		return errText("缺少参数 urls（磁力链接或 .torrent 的 HTTP(S) 地址，可多个）")
+	urls, argErr := strictStringSlice(args, "urls", false)
+	if argErr != "" {
+		return errText(argErr + "（磁力链接或 .torrent 的 HTTP(S) 地址，可多个）")
 	}
 	form := url.Values{}
 	form.Set("urls", strings.Join(urls, "\n"))
@@ -513,7 +557,7 @@ func torrentsAction(actions []string, hashes any) (string, bool) {
 	case []string:
 		hs = strings.Join(v, "|")
 	case nil:
-		hs = "all"
+		return errText("缺少参数 hashes（必须显式指定任务 hash 或 all）")
 	default:
 		hs = strValue(v)
 	}
@@ -533,19 +577,32 @@ func torrentsAction(actions []string, hashes any) (string, bool) {
 }
 
 func toolStartTorrents(args map[string]any) (string, bool) {
-	return torrentsAction([]string{"start", "resume"}, args["hashes"])
+	hashes, argErr := strictStringSlice(args, "hashes", true)
+	if argErr != "" {
+		return errText(argErr)
+	}
+	return torrentsAction([]string{"start", "resume"}, hashes)
 }
 
 func toolStopTorrents(args map[string]any) (string, bool) {
-	return torrentsAction([]string{"stop", "pause"}, args["hashes"])
+	hashes, argErr := strictStringSlice(args, "hashes", true)
+	if argErr != "" {
+		return errText(argErr)
+	}
+	return torrentsAction([]string{"stop", "pause"}, hashes)
 }
 
 func toolDeleteTorrents(args map[string]any) (string, bool) {
-	hashes := cleanHashes(argStringSlice(args, "hashes"))
-	if len(hashes) == 0 {
-		return errText("缺少参数 hashes（任务 hash 数组）")
+	hashes, argErr := strictStringSlice(args, "hashes", false)
+	if argErr != "" {
+		return errText(argErr)
 	}
 	deleteFiles := "false"
+	if raw, exists := args["delete_files"]; exists {
+		if _, ok := raw.(bool); !ok {
+			return errText("参数 delete_files 必须是布尔值")
+		}
+	}
 	if argBool(args, "delete_files") {
 		deleteFiles = "true"
 	}
