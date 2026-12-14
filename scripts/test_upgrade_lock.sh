@@ -9,7 +9,7 @@ mkdir -p "$TRIM_PKGVAR"
 . "$ROOT/cmd/upgrade_lock.sh"
 
 QBT_LOCK_OWNER_TAG="lock-test"
-qbt_lock "test.lock" 0
+qbt_lock "test.lock" 1
 LOCK_FILE="$QBT_LOCK_FILE"
 [ -f "$LOCK_FILE" ] || { echo "lock file missing"; exit 1; }
 INODE_BEFORE="$(stat -c %i "$LOCK_FILE")"
@@ -22,12 +22,12 @@ INODE_AFTER="$(stat -c %i "$LOCK_FILE")"
 (
   . "$ROOT/cmd/upgrade_lock.sh"
   QBT_LOCK_OWNER_TAG="lock-holder"
-  qbt_lock "test.lock" 0
+  qbt_lock "test.lock" 1
   sleep 2
 ) &
 HOLDER_PID=$!
 sleep 0.2
-if qbt_lock "test.lock" 0; then
+if qbt_lock "test.lock" 1; then
   qbt_unlock
   kill "$HOLDER_PID" 2>/dev/null || true
   wait "$HOLDER_PID" 2>/dev/null || true
@@ -37,7 +37,7 @@ fi
 wait "$HOLDER_PID"
 
 # 持锁释放后可再次获取，且仍使用同一个文件 inode。
-qbt_lock "test.lock" 0
+qbt_lock "test.lock" 1
 INODE_FINAL="$(stat -c %i "$LOCK_FILE")"
 [ "$INODE_BEFORE" = "$INODE_FINAL" ] || { echo "lock inode changed across acquisitions"; exit 1; }
 qbt_unlock
