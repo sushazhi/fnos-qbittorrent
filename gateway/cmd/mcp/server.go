@@ -117,27 +117,29 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 与 Python 版一致：没有 Content-Length（chunked）或长度为 0 都按
-	// 「空 body」处理，最终表现为 JSON 解析失败。
-	if r.ContentLength < 0 || r.ContentLength == 0 {
-		w.Header().Set("Connection", "close")
-		s.rpcError(w, http.StatusBadRequest, -32700, "Parse error: 请求体不是合法 JSON")
-		return
-	}
+	// ContentLength == -1 通常表示合法的 chunked 请求，不能据此判为空 body。
+	// 用 LimitReader 多读 1 字节检测超限，避免按不可信 Content-Length 预分配内存。
 	if r.ContentLength > maxBodyBytes {
 		w.Header().Set("Connection", "close")
 		s.sendJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "请求体过大"})
 		return
 	}
-
-	raw := make([]byte, r.ContentLength)
-	if _, err := io.ReadFull(r.Body, raw); err != nil {
-		// 客户端中途断开：已完成部分读取也不能当完整请求处理
+	raw, err := io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
+	if err != nil {
+		w.Header().Set("Connection", "close")
+		s.rpcError(w, http.StatusBadRequest, -32700, "Parse error: 请求体读取失败")
+		return
+	}
+	if int64(len(raw)) > maxBodyBytes {
+		w.Header().Set("Connection", "close")
+		s.sendJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "请求体过大"})
+		return
+	}
+	if len(raw) == 0 {
 		w.Header().Set("Connection", "close")
 		s.rpcError(w, http.StatusBadRequest, -32700, "Parse error: 请求体不是合法 JSON")
 		return
 	}
-
 	var probe any
 	if err := json.Unmarshal(raw, &probe); err != nil {
 		s.rpcError(w, http.StatusBadRequest, -32700, "Parse error: 请求体不是合法 JSON")
