@@ -4,7 +4,7 @@
  */
 
 /**
- * 目录选择器前端行为回归（本地可选测试，CI 不跑）。
+ * 目录选择器前端行为回归（CI 固定安装 jsdom 并执行）。
  *
  * 覆盖 gateway/assets/picker.js.tmpl 的核心行为：
  *   1. 原生 WebUI：.pathDirectory / 动态监视文件夹 / .pathFile 装饰，WebUI 静态目录排除；
@@ -20,7 +20,7 @@
  *   pnpm add jsdom            # 或 npm i jsdom
  *   NODE_PATH=/tmp/qb-picker/node_modules node scripts/test_picker_js.mjs
  *
- * 未安装 jsdom 时脚本打印 skip 并返回 0，不会影响其它测试。
+ * 设置 PICKER_TEST_REQUIRE=1 时，缺少 jsdom 会失败，防止 CI 静默跳过。
  */
 
 import fs from 'node:fs';
@@ -62,6 +62,10 @@ async function loadJsdom() {
 
 JSDOM = await loadJsdom();
 if (!JSDOM) {
+  if (process.env.PICKER_TEST_REQUIRE === '1') {
+    console.error('[error] CI 要求 jsdom，但未找到依赖');
+    process.exit(1);
+  }
   console.log('[skip] 未找到 jsdom；安装方式见脚本头部注释');
   process.exit(0);
 }
