@@ -8,9 +8,8 @@
 #      改为放在 TRIM_PKGVAR（持久）派生目录，并在 TRIM_PKGTMP 不可用时回退到 /tmp。
 #   2. 锁文件内容记录持有者 PID + 命令行 + 启动时间标记，用于判断"真并发"还是"残留锁"。
 #   3. 所有退出路径统一走 qbt_unlock（trap EXIT），不会再因为中途 exit 1 泄漏锁。
-#   4. 检测到锁被占用时，先等待，再检查持有者是否存活；持有者已死则安全接管。
-#      绝不强杀存活进程——避免把正在进行的真实升级打断。
-#   5. 旧版本（<=5.3.0.0）留在 TRIM_PKGTMP 里的锁文件会被自动清理。
+#   4. 锁文件 inode 必须稳定：持锁期间绝不 unlink，避免新旧 inode 被不同进程分别锁住。
+#   5. PID 仅用于诊断；能否接管只由内核 flock 判定。
 
 # 获取锁，返回 0 成功，非 0 失败。
 # 用法：qbt_lock <lock_name> [等待秒数]
@@ -25,7 +24,6 @@ qbt_lock() {
     QBT_LOCK_FD="${QBT_LOCK_FD:-200}"
 
     # 清理旧版本遗留在 TRIM_PKGTMP 的锁文件（它们已不再被本版本使用）
-    qbt_purge_legacy_lock "${lock_name}"
 
     # 打开锁文件（fd 由 QBT_LOCK_FD 指定）。放在子 shell 里做，避免 fd 泄漏到调用方失败路径
     eval "exec ${QBT_LOCK_FD}>>\"\${lock_file}\"" 2>/dev/null || return 1
@@ -50,10 +48,9 @@ qbt_lock() {
     owner_pid="$(qbt_lock_read_owner "${lock_file}")"
 
     if [ -n "${owner_pid}" ] && ! qbt_pid_alive "${owner_pid}"; then
-        # 持有者已退出但内核锁未释放（fd 被孤儿进程继承）。
-        # 重新打开锁文件并重试：若文件已被替换/释放，这一步会成功。
+        # PID 已退出不代表内核锁已释放：子进程可能继承 fd。
+        # 重新打开同一路径（绝不 unlink），由 flock 决定能否接管。
         eval "exec ${QBT_LOCK_FD}>&-" 2>/dev/null || true
-        rm -f "${lock_file}" 2>/dev/null || true
         eval "exec ${QBT_LOCK_FD}>>\"\${lock_file}\"" 2>/dev/null || return 1
         if eval "flock -n ${QBT_LOCK_FD}"; then
             qbt_lock_write_owner "${lock_file}"
@@ -81,7 +78,7 @@ qbt_unlock() {
         if [ -n "${QBT_LOCK_FILE:-}" ] && [ -f "${QBT_LOCK_FILE}" ]; then
             local cur
             cur="$(qbt_lock_read_owner "${QBT_LOCK_FILE}")"
-            [ "${cur}" = "$$" ] && rm -f "${QBT_LOCK_FILE}" 2>/dev/null
+            [ "${cur}" = "$" ] && : > "${QBT_LOCK_FILE}" 2>/dev/null
         fi
         QBT_LOCK_HOLDER=""
     fi
@@ -165,28 +162,7 @@ qbt_pid_alive() {
 # 清理旧版本（<=5.3.0.0）在临时目录遗留的锁文件
 # 仅当没有存活进程持有它时才删除：用 flock -n 探测
 # 若系统缺少 flock（理论上不会），保守起见不删除，避免误伤。
+# 不自动删除旧锁文件：flock 探测与 unlink 之间存在 TOCTOU 窗口。
 qbt_purge_legacy_lock() {
-    local lock_name="$1"
-    local legacy rc
-
-    command -v flock >/dev/null 2>&1 || return 0
-
-    for legacy in \
-        "${TRIM_PKGTMP:-/nonexistent}/${lock_name}" \
-        "/tmp/${lock_name}" \
-        "/var/tmp/${lock_name}"
-    do
-        [ -f "${legacy}" ] || continue
-        # 子 shell 里用独立 fd 探测：能拿到锁即说明无人持有
-        (
-            exec 211>>"${legacy}" 2>/dev/null || exit 2
-            flock -n 211 2>/dev/null || exit 1
-            exit 0
-        )
-        rc=$?
-        if [ "${rc}" -eq 0 ]; then
-            rm -f "${legacy}" 2>/dev/null || true
-        fi
-    done
     return 0
 }
