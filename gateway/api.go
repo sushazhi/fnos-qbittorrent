@@ -17,6 +17,46 @@ import (
 	"time"
 )
 
+// writeFileAtomic 在目标文件同一目录写入临时文件并 Rename，避免进程中断时留下半截配置。
+// 如果目标文件已存在，保留其权限位；Rename 成功后同步目录项。
+func writeFileAtomic(path string, data []byte, perm fs.FileMode) error {
+	dir := filepath.Dir(path)
+	mode := perm
+	if info, err := os.Stat(path); err == nil {
+		mode = info.Mode().Perm()
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	tmp, err := os.CreateTemp(dir, "."+filepath.Base(path)+".tmp-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	defer os.Remove(tmpName)
+	if err := tmp.Chmod(mode); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpName, path); err != nil {
+		return err
+	}
+	if d, err := os.Open(dir); err == nil {
+		_ = d.Sync()
+		_ = d.Close()
+	}
+	return nil
+}
 // ---------------------------------------------------------------------------
 // 代理自有 /api 端点
 // ---------------------------------------------------------------------------
@@ -377,7 +417,7 @@ func (gw *Gateway) handleSetSavePath(w http.ResponseWriter, r *http.Request) {
 	if cfg, ok := gw.readConfigText(); ok {
 		cfg = setConfValue(cfg, `Session\DefaultSavePath`, newPath)
 		cfg = setConfValue(cfg, `Session\TempPath`, newPath+"/temp/")
-		if err := os.WriteFile(gw.configPath, []byte(cfg), 0o644); err != nil {
+		if err := writeFileAtomic(gw.configPath, []byte(cfg), 0o644); err != nil {
 			writeAPIError(w, http.StatusInternalServerError, err.Error())
 			return
 		}
