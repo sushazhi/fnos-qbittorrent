@@ -1,5 +1,5 @@
 appname = qBittorrent-VueTorrent
-version = 5.3.1-2
+version = 5.3.1-4
 display_name = qBittorrent
 desc = <b>功能强大的BitTorrent下载工具</b>，支持RSS订阅、搜索引擎、速度控制、WebUI远程访问。<br><br>🎨 <b>智能适配：</b>VueTorrent正常在iframe中使用 | 原生WebUI自动弹出新标签页解决iframe兼容问题 | VueTorrent 内目录/文件路径一键调用 fnOS 文件夹选择器<br><br>🤖 <b>MCP AI 接入：</b>内置MCP Server，DeepSeek Harness / Hermes / QwenPaw / OpenClaw等AI客户端可直接管理下载任务<br><br>🐛 <b>问题反馈：</b><a href="https://github.com/sushazhi/fnos-qbittorrent/issues" target="_blank">GitHub Issues</a> | QQ 群：1097501875
 
@@ -25,4 +25,4 @@ desktop_uidir = ui
 desktop_applaunchname = qBittorrent-VueTorrent.App
 
 # 更新日志
-changelog = v5.3.1-2<br>1. 包名改为 qBittorrent-VueTorrent<br>2. 旧数据自动迁移<br>3. 原生UI 去掉目录按钮，添加种子等对话框不再弹窗<br>4. 修复选择器「应用不存在」
+changelog = v5.3.1-4<br>1. 修复账号密码改动不生效（互相覆盖、重装重置）<br>2. 修复「保存成功却没生效」与设置项回退<br>3. MCP 支持流式与批量请求

@@ -632,6 +632,39 @@ def prepare_exec_permissions(build_dir):
     log(f"  补可执行位: {count} 个文件", "gray")
 
 
+def check_qbt_contract_keys(nox_path):
+    """用 gateway/qbtkeys_test.go 核对网关写入的偏好键在这份 nox 里仍然存在。
+
+    该测试默认跳过（需要 QBITTORRENT_NOX_BIN），这里把刚下载到的 nox 传进去跑一次。
+    只告警不阻断：go 不在 PATH、测试被 -short 跳过等情况都不应该让打包失败。
+    """
+    go = shutil.which("go")
+    if not go or not os.path.isfile(nox_path):
+        return
+    env = dict(os.environ)
+    env["QBITTORRENT_NOX_BIN"] = os.path.abspath(nox_path)
+    try:
+        proc = subprocess.run(
+            [go, "test", "-count=1", "-run", "TestQbtBinaryPreferenceKeys", "."],
+            cwd=GO_GATEWAY_SRC, env=env, capture_output=True, text=True,
+            encoding="utf-8", errors="replace", timeout=180,
+        )
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"  契约守卫未执行（{e}），跳过", "yellow")
+        return
+    out = (proc.stdout or "") + (proc.stderr or "")
+    if proc.returncode == 0:
+        log("  契约守卫通过：网关写入的偏好键在 qBittorrent 二进制里都存在", "green")
+        return
+    if "no test files" in out or "SKIP" in out or "跳过" in out:
+        log("  契约守卫被跳过（未注册该测试或未设置环境变量）", "gray")
+        return
+    log("  警告：网关写入的偏好键可能已被上游改名/删除：", "yellow")
+    for line in out.strip().splitlines()[-12:]:
+        log("    " + line, "yellow")
+    log("    后果是「设置保存成功但不生效」；请确认新键名后更新 gateway/api.go 的别名表。", "yellow")
+
+
 def build_go_binaries(arch, build_dir):
     """为 fpk 交叉编译两个 Go 二进制（网关代理 + MCP 服务）。
 
@@ -1093,6 +1126,12 @@ def main():
     if os.name == "posix":
         # copy2 保留缓存文件的权限，这里再显式兜一次，避免缓存来自旧脚本时没有执行位
         os.chmod(daemon_target, 0o755)
+
+    # 契约守卫：把网关会写的偏好键/配置键拿去问这份 nox 二进制，确认名字真的存在。
+    # qBittorrent 对不认识的键是「静默忽略并回 200」，名字被上游改名时没有任何报错，
+    # 只有真机表现为「设置存不住」。这里失败只告警不阻断（编译/下载环境差异都可能
+    # 让 go test 跑不起来），避免为了一个守卫把发布流程卡死。
+    check_qbt_contract_keys(daemon_target)
 
     # Go 二进制（网关代理 + MCP 服务；Python 版已全部移除）
     build_go_binaries(arch, BUILD_DIR)

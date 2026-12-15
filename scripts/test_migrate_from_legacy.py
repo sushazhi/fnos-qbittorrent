@@ -57,12 +57,27 @@ def check(name, ok, detail=""):
 
 
 def posix(path):
-    """把本地路径转成 bash 看得懂的路径（Windows 上经 cygpath；POSIX 上原样返回）。"""
+    """把本地路径转成 bash 看得懂的路径（Windows 上经 cygpath；POSIX 上原样返回）。
+
+    没有 cygpath 时不能直接返回原生路径：cmd/* 里的路径处理是按 POSIX 写的
+    （例如 `vol="${vol%%@appdata/*}"`），拿到 `C:\\...\\@appdata\\xxx` 这种反斜杠
+    路径时前缀截取会落空，脚本只能退回 `/vol*/@appshare/...` 的 glob，在沙箱里
+    一条都匹配不上 —— 表现为「delete：迁移记录已清除」失败，而真机（Linux）根本
+    不会走到这条分支。所以这里退化成 MSYS 形态（`C:\\a\\b` → `/c/a/b`）。
+    """
     if not CYGPATH:
-        return path
+        return _msys_path(path)
     r = subprocess.run([CYGPATH, "-u", path], capture_output=True,
                        text=True, encoding="utf-8", errors="replace")
     return r.stdout.strip() or path
+
+
+def _msys_path(path):
+    """Windows 原生路径 → MSYS bash 能识别的 /<盘符小写>/... 形态。"""
+    p = str(path)
+    if re.match(r"^[A-Za-z]:[\\/]", p):
+        p = "/" + p[0].lower() + p[2:]
+    return p.replace("\\", "/")
 
 
 def read(path):

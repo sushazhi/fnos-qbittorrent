@@ -16,14 +16,35 @@ import (
 // apiPrefix 是 qBittorrent WebUI API 的固定前缀。
 const apiPrefix = "/api/v2/"
 
-// qbtAPI 调用 qBittorrent WebUI API（本地免密：LocalHostAuth=false）。
+// qbtAPI 调用 qBittorrent WebUI API。
 //
 // 返回 (status, parsed)：status 为 0 表示连接失败（对应 Python 的 None）；
 // parsed 是 JSON 解码结果，非 JSON 响应退化为字符串。
 // 抽成变量是为了测试里能注入假后端。
 var qbtAPI = realQbtAPI
 
+// realQbtAPI 直连本机 WebUI API，能拿到 Web API Key 就带上（Authorization: Bearer）。
+//
+// 为什么必须带：MCP 以前完全依赖「对本地主机上的客户端跳过身份验证」，
+// 用户一旦在 WebUI 里取消勾选，出站请求全部 403，而 MCP 没有网关那套
+// APIKey/登录兜底，工具就全废了。qBittorrent 5.2+ 的 Bearer 鉴权与那个开关
+// 无关，带上 Key 两种状态下都能用。
+// Key 从 qBittorrent.conf 读，按 mtime 缓存（见 apiKey），面板里轮换后自动跟随。
+// 读不到 Key 时保持原来的裸请求：老版本不认 Bearer，不能把本来能用的场景弄坏。
+// Key 与 qBittorrent 实际值不符（配置文件被手改、或刚轮换还没落盘）会 401/403，
+// 这时退回裸请求再试一次——本地免认证开着就还能干活，不至于从能用变不能用。
 func realQbtAPI(method, path string, body []byte, headers map[string]string) (int, any) {
+	key := apiKey()
+	status, parsed := doQbtAPI(method, path, body, headers, key)
+	if key != "" && (status == http.StatusUnauthorized || status == http.StatusForbidden) {
+		if retryStatus, retryParsed := doQbtAPI(method, path, body, headers, ""); retryStatus != http.StatusUnauthorized && retryStatus != http.StatusForbidden {
+			return retryStatus, retryParsed
+		}
+	}
+	return status, parsed
+}
+
+func doQbtAPI(method, path string, body []byte, headers map[string]string, key string) (int, any) {
 	u := "http://127.0.0.1:" + strconv.Itoa(webuiPort) + path
 	var reader io.Reader
 	if body != nil {
@@ -36,6 +57,10 @@ func realQbtAPI(method, path string, body []byte, headers map[string]string) (in
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	for k, v := range headers {
 		req.Header.Set(k, v)
+	}
+	// 调用方显式指定了 Authorization 就不覆盖。
+	if key != "" && req.Header.Get("Authorization") == "" {
+		req.Header.Set("Authorization", "Bearer "+key)
 	}
 	client := &http.Client{Timeout: 15 * time.Second}
 	resp, err := client.Do(req)
@@ -363,7 +388,7 @@ func toolAppInfo(_ map[string]any) (string, bool) {
 	if s1 != 200 {
 		return errText(fmt.Sprintf("无法连接 qBittorrent（HTTP %s），请确认应用正在运行", statusText(s1)))
 	}
-	s2, webui := qbtAPI("GET", "/api/v2/app/webuiVersion", nil, nil)
+	s2, webui := qbtAPI("GET", "/api/v2/app/webapiVersion", nil, nil)
 	out := map[string]any{
 		"qbit_version":  ver,
 		"webui_version": nil,

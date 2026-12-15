@@ -122,6 +122,41 @@ func TestPickerAuthorizeFallbacks(t *testing.T) {
 	}
 }
 
+// TestPickerExportDirToggles VueTorrent 2.38 的「将 .torrent 文件复制到」
+// 勾选框监听写错：watch 的 getter 返回的是 ref 本身（() => isExportDirEnabled），
+// 回调里又取 v.value，依赖没被追踪，取消勾选只置灰输入框，preferences.export_dir
+// 不会被清空。保存时提交的仍是旧目录 → qBittorrent 继续导出；重开设置页时勾选
+// 状态由 export_dir 是否非空推出，于是又变回勾选。注入脚本必须接管这两个勾选框。
+func TestPickerExportDirToggles(t *testing.T) {
+	gw := newTestGW(t, "http://127.0.0.1:1", "")
+	script := string(gw.injectScript())
+
+	for _, want := range []string{
+		"function wireExportToggles()",
+		"data-qb-export-toggle",
+		"exportToggleMemo",
+		"export_dir_fin",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("picker script missing %q", want)
+		}
+	}
+	// 必须挂在常规扫描里：设置页重渲染会换掉 input 节点，只绑一次会失效
+	start := strings.Index(script, "function scanAll() {")
+	if start < 0 {
+		t.Fatal("scanAll missing")
+	}
+	scan := script[start:]
+	scan = scan[:strings.Index(scan, "\n  }")]
+	if !strings.Contains(scan, "wireExportToggles();") {
+		t.Error("scanAll must re-wire the export dir toggles")
+	}
+	// 取消勾选要清空 store 里的目录，只改 DOM 保存时就白清了
+	if !strings.Contains(script, `p[key] = "";`) {
+		t.Error("unchecking must clear preferences[export_dir]")
+	}
+}
+
 // TestPickerInjectedIntoProxiedHTML 确认代理返回的 HTML（VueTorrent 首页、
 // 原生 UI 的对话框页等）都带上了选择器脚本，而不只是 injectScript 本身。
 func TestPickerInjectedIntoProxiedHTML(t *testing.T) {

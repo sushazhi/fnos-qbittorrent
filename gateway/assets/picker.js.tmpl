@@ -30,7 +30,7 @@
 
   // 启动标记：脚本未执行（没注入 / 被 CSP 拦截 / 旧构建）时连这个都没有。
   // 排查时先看 window.__qbPickLoaded，再看 window.__qbPickError。
-  var PICKER_VERSION = "1.3.0";
+  var PICKER_VERSION = "1.4.0";
   window.__qbPickLoaded = PICKER_VERSION;
 
   if (window.__qbPick) {
@@ -1031,11 +1031,16 @@
   }
 
   // Vuetify 的 combobox 填完后菜单可能还开着，补一次 Esc + blur 收尾。
+  // bubbles 必须是 false：VueTorrent 的设置页在 document 上监听 keydown，
+  // 收到 Escape 就 router.push(dashboard)（Settings 组件里的 onKeydown）。
+  // 之前用冒泡的 Escape 收菜单，结果每次选完目录都被当成「关闭设置页」，
+  // 页面跳回仪表盘，用户正在改的设置连同刚选的值一起没了。
+  // 不冒泡时 Vuetify 自己挂在 input 元素上的 keydown 监听照样能收到。
   function closeMenu(input) {
     try {
       if (typeof window.KeyboardEvent === "function") {
         var ev = new window.KeyboardEvent("keydown", {
-          key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: true
+          key: "Escape", code: "Escape", keyCode: 27, which: 27, bubbles: false
         });
         input.dispatchEvent(ev);
       }
@@ -1110,6 +1115,9 @@
         if (ev && ev.stopPropagation) { ev.stopPropagation(); }
       } catch (e) {}
       if (btn.disabled) { return; }
+      // 选择器开着时整页可能被重渲染导致按钮被新建出来（disabled 没了）：
+      // 用当前按钮上的「正在选」标记兜底，避免同时开两个选择器。
+      if (btn.getAttribute && btn.getAttribute("data-qb-picking") === "1") { return; }
       input = liveInput(input);
       var request;
       if (mode === "dir") {
@@ -1120,6 +1128,7 @@
         request = { directory: false, title: "选择文件" };
       }
       btn.disabled = true;
+      try { btn.setAttribute("data-qb-picking", "1"); } catch (e) {}
       // 真正回填。只有通过下面的写探针（或探针不可用）才会走到这里：
       // 填一个写不进去的路径，用户要等 qB 报错才知道问题在哪。
       function commit(picked) {
@@ -1146,16 +1155,18 @@
       }
       // 选到路径后的统一收尾：目录字段校验目录本身，文件字段校验所在目录能不能写
       function applyPicked(picked) {
-        if (!picked) { btn.disabled = false; return; }
+        if (!picked) { btn.disabled = false; try { btn.removeAttribute("data-qb-picking"); } catch (e) {} return; }
         var targetDir = mode === "file" ? parentDirOf(picked) : picked;
         ensureWritable(targetDir, function (ok) {
           btn.disabled = false;
+          try { btn.removeAttribute("data-qb-picking"); } catch (e) {}
           if (!ok) { return; }
           commit(picked);
         });
       }
       pick(request).then(applyPicked).catch(function (e) {
         btn.disabled = false;
+        try { btn.removeAttribute("data-qb-picking"); } catch (e) {}
         debug("pick failed", e);
         toast("error", "选择失败，请重试");
       });
@@ -1418,12 +1429,19 @@
       if (!input) { vueStats.skipped++; return; }
       var mode = vueFieldMode(vnode);
       var component = vnode.component || null;
+      // 标签优先取 DOM（.v-label 就是用户看到的那行字），取不到再退回组件
+      // props.label：Vuetify 在某些布局下会把 label 渲染移出字段容器，只靠
+      // DOM 会认不出「将 .torrent 文件复制到」这类字段。
+      var labelText = fieldLabel(el) || vnodeLabel(vnode);
       el.setAttribute("data-qb-pick", "vue");
       vueStats.decorated++;
       var btn = makeButton(mode, input, function (value) {
+        var before = String(input.value == null ? "" : input.value);
+        // 先同步 Pinia：此刻 store 里还是旧值，按「旧值 == 某个路径类偏好」认领才准。
+        var claimed = syncPreferenceField(before, value, labelText);
         // 首选组件 emit：直接走 v-model，中文路径/特殊字符都不会被鼠标事件干扰。
         var emitted = false;
-        if (component && typeof component.emit === "function") {
+        if (component && typeof component.emit === "function" && hasModelListener(component)) {
           try {
             component.emit("update:modelValue", value);
             emitted = true;
@@ -1432,7 +1450,11 @@
           }
         }
         if (!emitted) { setInputValue(input, value); }
+        else { verifyEmit(component, input, value); }
         closeMenu(input);
+        if (claimed.unchanged) { return; }
+        if (claimed.key) { persistPrefPath(claimed.key, value); }
+        else { reportUnclaimed(labelText, value); }
       });
 
       var appendInner = el.querySelector ? el.querySelector(".v-field__append-inner") : null;
@@ -1482,6 +1504,17 @@
     return String(text || "");
   }
 
+  // 组件 props 上的 label 是未渲染的原文（已翻译），DOM 取不到时用它兜底。
+  function vnodeLabel(vnode) {
+    try {
+      var p = vnode && vnode.props;
+      if (p && typeof p.label === "string" && p.label) { return p.label; }
+      var c = vnode && vnode.component;
+      if (c && c.props && typeof c.props.label === "string" && c.props.label) { return c.props.label; }
+    } catch (e) {}
+    return "";
+  }
+
   // 「当…更改时」这类行为下拉框也是 .v-field + 标签，标签里可能就带"保存路径"，
   // 但它们不是路径输入框：Vuetify 的 v-select 输入是只读的（且根节点带 v-select 类）。
   // 两种特征都排除，避免给这些下拉框挂上目录按钮。
@@ -1520,9 +1553,15 @@
   }
 
   function decorateVueFieldDom(root, field, input, mode) {
+    var labelText = fieldLabel(field);
     var btn = makeButton(mode, input, function (value) {
+      var before = String(input.value == null ? "" : input.value);
+      var claimed = syncPreferenceField(before, value, labelText);
       setInputValue(input, value);
       closeMenu(input);
+      if (claimed.unchanged) { return; }
+      if (claimed.key) { persistPrefPath(claimed.key, value); }
+      else { reportUnclaimed(labelText, value); }
     });
     var appendInner = field.querySelector(".v-field__append-inner");
     if (appendInner) {
@@ -1636,6 +1675,7 @@
     for (var i = 0; i < watchedSyncs.length; i++) {
       try { watchedSyncs[i](); } catch (e) {}
     }
+    wireExportToggles();
     scheduleVueWalk();
   }
 
@@ -1684,6 +1724,7 @@
         } catch (e) { return null; }
       })(),
       labelMatches: countLabelPathFields(),
+      exportToggles: document.querySelectorAll("[data-qb-export-toggle]").length,
       vueWalk: lastVueWalk,
       lastPick: lastPick,
       url: window.location.href
@@ -1814,6 +1855,298 @@
   // 给 inject.js 的兜底分支复用（那条分支拿不到本文件的闭包）
   window.__qbSyncSavePathPrefs = syncPreferences;
 
+  // 设置页的路径字段是普通 VTextField（不是 ServerPathField），组件树那条
+  // emit('update:modelValue') 用不上，只能写 DOM + 派发 input/change。
+  // 多数情况下 Vuetify 的 onInput 会把值同步回 v-model；但字段一旦被重渲染、
+  // 或用户选完马上离开设置页，值就只剩在 DOM 里。点「保存」时 POST 的是 Pinia
+  // preferences，里面还是旧路径 → qBittorrent 照旧值存 → 刷新后看起来就是
+  // 「刚选的文件夹消失了」。所以写完 DOM 再补一次 store 同步。
+  // 认领规则保守到只认「字段原值恰好等于某个路径类偏好」：宁可少同步，
+  // 也不能把无关字段的值写进 preferences。
+  var PREF_PATH_KEYS = ["save_path", "temp_path", "export_dir", "export_dir_fin"];
+
+  function isSettingsRoute() {
+    try {
+      var u = String(window.location.hash || "") + "#" + String(window.location.pathname || "");
+      return u.indexOf("/settings") >= 0;
+    } catch (e) { return false; }
+  }
+
+  // 认领「这个字段对应哪个路径类偏好」。分开成纯函数（不写 store、不碰 DOM），
+  // 便于测试，也避免「返回字符串」同时承担三种语义（键名 / 不用写 / 失败）。
+  //
+  // 标签匹配要收窄：只认完整词组，不拿单个字去撞——早先 /(复制|导出)/ 会把
+  // 「导出 .torrent 的目标位置」和「复制种子到」都算成同一类，遇到混合标签
+  // （如「保存副本的目录」）还会落到错误的键上。命中多个键时宁可不认，
+  // 让用户点「保存」，也别把值写进错误字段。
+  function claimPrefPathKey(oldValue, label) {
+    try {
+      var old = String(oldValue == null ? "" : oldValue);
+      var text = String(label || "");
+      var prefer = "";
+      if (/(临时目录|未完成目录|未完成文件|incomplete|temp\s*(dir|folder|directory)|temporary\s*(dir|folder|directory))/i.test(text)) {
+        prefer = "temp_path";
+      } else if (TORRENT_COPY_RE.test(text)) {
+        prefer = /(完成(时|后|的)?|finished|complete(?:\s|$))/i.test(text) &&
+          !/(未完成|incomplete|unfinished)/i.test(text) ? "export_dir_fin" : "export_dir";
+      }
+
+      var stores = vuePiniaStores();
+      var st = stores ? stores.get("preferences") : null;
+      var p = st && st.preferences ? st.preferences : null;
+      var hits = [];
+      if (p) {
+        for (var i = 0; i < PREF_PATH_KEYS.length; i++) {
+          if (old && samePath(String(p[PREF_PATH_KEYS[i]] || ""), old)) { hits.push(PREF_PATH_KEYS[i]); }
+        }
+      }
+      // 标签命中优先；但若标签命中的键与「旧值唯一命中」的键冲突，说明标签
+      // 不可信（例如字段被重命名/翻译），退回旧值命中；都不可信则不认。
+      if (prefer) {
+        if (hits.length === 1 && hits[0] !== prefer) {
+          debug("label says " + prefer + " but old value matches " + hits[0] + ", label ignored");
+          return { key: hits[0], source: "value" };
+        }
+        return { key: prefer, source: "label" };
+      }
+      if (hits.length === 1) { return { key: hits[0], source: "value" }; }
+      return { key: "", source: "" };
+    } catch (e) {
+      debug("claimPrefPathKey failed", e);
+      return { key: "", source: "" };
+    }
+  }
+
+  // 把新值写进 Pinia preferences；认领失败返回 false（不写）。
+  function syncPreferenceField(oldValue, newValue, label) {
+    try {
+      if (!isSettingsRoute()) { return { key: "", unchanged: false }; }
+      var old = String(oldValue == null ? "" : oldValue);
+      if (samePath(old, newValue)) { return { key: "", unchanged: true }; }
+      var claimed = claimPrefPathKey(old, label);
+      if (!claimed.key) { return { key: "", unchanged: false }; }
+      var stores = vuePiniaStores();
+      var st = stores ? stores.get("preferences") : null;
+      var p = st && st.preferences ? st.preferences : null;
+      if (p) { p[claimed.key] = newValue; }
+      // 记下最近一次真正用过的目录：取消勾选后清空了 store，重新勾选时要靠它回填
+      if (claimed.key === "export_dir" || claimed.key === "export_dir_fin") {
+        rememberExportDir(claimed.key, newValue);
+      }
+      return { key: claimed.key, unchanged: false };
+    } catch (e) {
+      debug("syncPreferenceField failed", e);
+      return { key: "", unchanged: false };
+    }
+  }
+
+  // ---------------------------------------------------------------------
+  // 「将 .torrent 文件复制到」的启停勾选框
+  // ---------------------------------------------------------------------
+  // 上游（VueTorrent 2.38 Downloads.vue）这两个勾选框只绑了组件内的局部 ref：
+  //
+  //   watch(() => isExportDirEnabled, v => { if (!v.value) preferences.export_dir = '' })
+  //
+  // getter 返回的是 ref 对象本身，没有读过 .value → 依赖没被追踪，回调永远
+  // 不执行。取消勾选只是把输入框置灰，preferences.export_dir 仍是旧目录，
+  // 点「保存」提交的还是旧值，qBittorrent 照旧按该目录导出；重开设置页时
+  // 勾选状态又是从 export_dir.length > 0 推出来的，于是表现为「取消勾选
+  // 不生效、关掉窗口再打开又勾上了」。前端是原样打包的 release，改不了上游
+  // 源码，这里在设置页接管这两个勾选框：取消勾选就把 store 里的目录清空
+  // （保存时才提交），重新勾选再把刚才的路径填回去，省得用户重选一遍。
+  //
+  // 记住的路径放 localStorage：取消勾选并保存后，目录已经从 preferences 里
+  // 清掉了（网关读侧把「关着」还原成空串），没有这份记忆，下次打开设置页
+  // 再勾选就只剩一个空框。
+  var EXPORT_MEMO_KEY = "qb-export-dir-memo:" + APP_NAME;
+  var exportToggleMemo = (function () {
+    var memo = { export_dir: "", export_dir_fin: "" };
+    try {
+      var raw = window.localStorage.getItem(EXPORT_MEMO_KEY);
+      var saved = raw ? JSON.parse(raw) : null;
+      if (saved && typeof saved === "object") {
+        if (typeof saved.export_dir === "string") { memo.export_dir = saved.export_dir; }
+        if (typeof saved.export_dir_fin === "string") { memo.export_dir_fin = saved.export_dir_fin; }
+      }
+    } catch (e) {
+      debug("read export dir memo failed", e);
+    }
+    return memo;
+  })();
+
+  function rememberExportDir(key, value) {
+    exportToggleMemo[key] = value;
+    try {
+      window.localStorage.setItem(EXPORT_MEMO_KEY, JSON.stringify(exportToggleMemo));
+    } catch (e) {}
+  }
+
+  // 标签 → 偏好键。认「将 .torrent 文件复制到」这一族标签，再按有无「完成」
+  // 区分两个字段；「未完成」的那个字段是另一组设置，明确不抢。
+  function exportToggleKey(label) {
+    var text = String(label || "");
+    if (!TORRENT_COPY_RE.test(text)) { return ""; }
+    if (/(未完成|incomplete|unfinished)/i.test(text)) { return ""; }
+    return /(完成|finished|complete)/i.test(text) ? "export_dir_fin" : "export_dir";
+  }
+
+  // 勾选框与路径框是同一行的兄弟节点（上游模板把两者放进同一个 div）。
+  // 从字段往上最多找四层就收手：再多就会爬到整列/整段，绑到隔壁那一行的
+  // 勾选框上，取消别的设置时把这里的目录也清掉。
+  function exportToggleBox(field) {
+    try {
+      var node = field;
+      for (var i = 0; i < 4; i++) {
+        node = node.parentElement;
+        if (!node) { return null; }
+        var box = node.querySelector('input[type="checkbox"]');
+        if (box) { return box; }
+      }
+    } catch (e) {}
+    return null;
+  }
+
+  function preferenceStore() {
+    try {
+      var stores = vuePiniaStores();
+      return stores ? stores.get("preferences") : null;
+    } catch (e) {
+      return null;
+    }
+  }
+
+  function bindExportToggle(box, key) {
+    box.setAttribute("data-qb-export-toggle", key);
+    box.addEventListener("change", function () {
+      try {
+        var st = preferenceStore();
+        var p = st && st.preferences;
+        if (!p) { return; }
+        var cur = String(p[key] == null ? "" : p[key]);
+        if (box.checked) {
+          if (!cur && exportToggleMemo[key]) { p[key] = exportToggleMemo[key]; }
+          return;
+        }
+        if (cur) { rememberExportDir(key, cur); }
+        p[key] = "";
+        debug("export dir disabled: " + key);
+      } catch (e) {
+        debug("export toggle sync failed", e);
+      }
+    });
+  }
+
+  // 每次扫描都过一遍：设置页重渲染会换掉 input 节点，标记丢了就重新绑。
+  function wireExportToggles() {
+    try {
+      var fields = document.querySelectorAll(".v-field");
+      for (var i = 0; i < fields.length; i++) {
+        var field = fields[i];
+        var input = field.querySelector("input");
+        if (!input || isSelectLike(field, input)) { continue; }
+        var key = exportToggleKey(fieldLabel(field));
+        if (!key) { continue; }
+        var box = exportToggleBox(field);
+        if (!box || box.getAttribute("data-qb-export-toggle") === key) { continue; }
+        bindExportToggle(box, key);
+      }
+    } catch (e) {
+      debug("wireExportToggles failed", e);
+    }
+  }
+
+  // 设置页的路径偏好（默认保存路径、.torrent 复制目录等）选完后，直接把
+  // 结果写进 qBittorrent：路径先落盘并实时应用，不依赖用户随后点「保存」。
+  // Pinia / DOM 同步仍要做——那决定界面上显示的值和保存时提交的值。
+  // 同一时间只允许一个写路径请求在飞：用户连点两次目录按钮时，第二次请求
+  // 可能与第一次交错到达（改不同设置或同一设置的两个值），后到的覆盖先到的。
+  // 用 key 作为闸门：同一键上一次还没返回，就先忽略这次的重复点击。
+  var PERSIST_INFLIGHT = {};
+
+  function persistPrefPath(key, newPath) {
+    try {
+      if (PERSIST_INFLIGHT[key]) {
+        debug("persistPrefPath skipped (in flight): " + key);
+        return Promise.resolve(null);
+      }
+      PERSIST_INFLIGHT[key] = true;
+      var isSave = key === "save_path";
+      var url = PREFIX + (isSave ? "/api/set-save-path" : "/api/set-pref-path");
+      var payload = isSave
+        ? { path: newPath }
+        : { key: key, path: newPath };
+      return window.fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Qbt-Token": window.__qbtToken || ""
+        },
+        body: JSON.stringify(payload)
+      }).then(function (r) { return r.json(); }).then(function (res) {
+        if (res && res.success) {
+          if (isSave) { updateDownloadPathUI(newPath); }
+          if (!res.applied) {
+            // 网关写了配置但 qBittorrent 没实时接受：把具体原因说出来，
+            // 别给一句「已保存」让用户白等。
+            toast("warning", res.note || "目录已写入配置，重启应用后生效");
+          } else {
+            toast("success", "目录已生效：" + newPath);
+          }
+        } else if (res && res.error) {
+          toast("warning", "目录没能写入：" + res.error);
+        }
+        return res;
+      }).catch(function (e) {
+        debug("persistPrefPath failed", e);
+        toast("warning", "目录没能写入，请检查应用是否在运行");
+        return null;
+      }).then(function (r) {
+        delete PERSIST_INFLIGHT[key];
+        return r;
+      }, function (e) {
+        delete PERSIST_INFLIGHT[key];
+        throw e;
+      });
+    } catch (e) { return Promise.resolve(null); }
+  }
+
+  // 设置页里认不出字段对应的偏好键时，明说一句：否则用户看到「填进去了」，
+  // 刷新后又变回去，完全不知道哪一步没生效。
+  function reportUnclaimed(label, value) {
+    try {
+      if (!isSettingsRoute()) { return; }
+      console.warn("[qb-pick] 没认出这个字段对应的下载设置，未自动保存", { label: label, value: value });
+      toast("warning", "已填入路径，但没认出这是哪个下载设置，请点「保存」确认");
+    } catch (e) {}
+  }
+
+  // v-model 编译后是 onUpdate:modelValue 监听；没有它，emit 就是发给空气，
+  // 组件不报错、值也不回填 —— 必须先确认监听器存在，否则直接写 DOM。
+  function hasModelListener(component) {
+    try {
+      var props = component && component.vnode && component.vnode.props;
+      return !!(props && (props["onUpdate:modelValue"] || props["onUpdate:model-value"] ||
+        props.onUpdateModelValue));
+    } catch (e) { return false; }
+  }
+
+  // emit 之后复核一次：组件 props 和 DOM 都还是旧值，说明这次 emit 没人接，
+  // 退回直接写 DOM，别让用户看到「选完了但框里没变」。
+  // 120ms 后输入框可能已经随设置页卸载（用户选完就离开）：先确认节点还在
+  // 文档里、且仍在设置页，否则不写——写到已卸载的节点毫无意义，还会把
+  // 用户后续打开的新页面里的同名字段搞乱。
+  function verifyEmit(component, input, value) {
+    later(function () {
+      try {
+        if (!input || !input.isConnected || !isSettingsRoute()) { return; }
+        var bound = component && component.props ? component.props.modelValue : undefined;
+        if (samePath(bound, value) || samePath(input.value, value)) { return; }
+        debug("component emit had no effect, falling back to DOM write");
+        setInputValue(input, value);
+      } catch (e) {}
+    }, 120);
+  }
+
   function updateDownloadPathUI(path) {
     var title = "打开下载目录: " + path;
     try {
@@ -1901,7 +2234,7 @@
     checkDir: checkDir,
     authorize: requestAuthorize,
     isSharedPath: isSharedPath,
-    refresh: function () { scanNative(document); walkVueTorrent(); },
+    refresh: function () { scanNative(document); wireExportToggles(); walkVueTorrent(); },
     diag: diag,
     version: PICKER_VERSION
   };
@@ -1931,11 +2264,6 @@
   }
 })();
 </script>
-
-
-
-
-
 
 
 

@@ -31,6 +31,8 @@ const (
 
 // skipWSHeaders 是 WebSocket 握手时我们自己重写、不再透传的头（Python L2710）。
 // cookie 也不透传：qBittorrent 的 WS 不靠 cookie 鉴权，少转发一个头更安全。
+// authorization / x-api-key 同理：网关给 HTTP 注入的 Web API Key 只用于
+// /api/v2 请求，WebSocket 握手不属于 API，带上去反而会被当成非法会话。
 var skipWSHeaders = map[string]bool{
 	"host":                   true,
 	"connection":             true,
@@ -40,6 +42,8 @@ var skipWSHeaders = map[string]bool{
 	"sec-websocket-protocol": true,
 	"origin":                 true,
 	"cookie":                 true,
+	"authorization":          true,
+	"x-api-key":              true,
 }
 
 // handleWebSocket 用原始 TCP 隧道转发 WebSocket（Python L2674-2775）。

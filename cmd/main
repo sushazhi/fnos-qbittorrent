@@ -71,6 +71,49 @@ read_qbt_port() {
     fi
 }
 
+# 打印配置文件里的 Web API Key（可能为空）。两种写法都认：
+# [WebUI] 段内裸键 APIKey= / WebAPIKey=，以及历史遗留的 WebUI\APIKey=。
+read_config_api_key() {
+    [ -f "$CONFIG_FILE" ] || return 0
+    awk '
+        /^[ \t]*\[WebUI\][ \t]*$/ { in_webui = 1; next }
+        /^[ \t]*\[/ { in_webui = 0; next }
+        in_webui && /^[ \t]*(APIKey|WebAPIKey)=/ { sub(/^[ \t]*(APIKey|WebAPIKey)=/, ""); print; exit }
+        /^[ \t]*WebUI\\(APIKey|WebAPIKey)=/ { sub(/^[ \t]*WebUI\\(APIKey|WebAPIKey)=/, ""); print; exit }
+    ' "$CONFIG_FILE" 2>/dev/null | tr -d '\r'
+}
+
+# 读 [WebUI] LocalHostAuth（true=不跳过本机认证）；缺失时按 qBittorrent 默认 true 算。
+read_localhost_auth() {
+    [ -f "$CONFIG_FILE" ] || { echo true; return 0; }
+    awk '
+        /^[ \t]*\[WebUI\][ \t]*$/ { in_webui = 1; next }
+        /^[ \t]*\[/ { in_webui = 0; next }
+        in_webui && /^[ \t]*LocalHostAuth=/ { sub(/^[ \t]*LocalHostAuth=/, ""); v = $0; exit }
+        /^[ \t]*WebUI\\LocalHostAuth=/ { sub(/^[ \t]*WebUI\\LocalHostAuth=/, ""); v = $0 }
+        END { print (v == "" ? "true" : v) }
+    ' "$CONFIG_FILE" 2>/dev/null | tr -d ' \r'
+}
+
+# 就地改写 LocalHostAuth，保留其余内容与权限位（凭据文件不能变成默认权限）。
+set_localhost_auth() {
+    [ -f "$CONFIG_FILE" ] || return 0
+    TMP_LHA=$(mktemp "${CONFIG_FILE}.lha.XXXXXX" 2>/dev/null) || return 0
+    awk -v val="$1" '
+        /^[ \t]*\[WebUI\][ \t]*$/ { in_webui = 1; print; next }
+        /^[ \t]*\[/ { in_webui = 0; print; next }
+        in_webui && /^[ \t]*LocalHostAuth=/ { if (!done) { print "LocalHostAuth=" val; done = 1 }; next }
+        /^[ \t]*WebUI\\LocalHostAuth=/ { if (!done) { print "WebUI\\LocalHostAuth=" val; done = 1 }; next }
+        { print }
+        END { if (!done) { print "[WebUI]"; print "LocalHostAuth=" val } }
+    ' "$CONFIG_FILE" > "$TMP_LHA" 2>/dev/null || { rm -f "$TMP_LHA"; return 0; }
+    if [ -s "$TMP_LHA" ]; then
+        chmod --reference="$CONFIG_FILE" "$TMP_LHA" 2>/dev/null || true
+        cat "$TMP_LHA" > "$CONFIG_FILE"
+    fi
+    rm -f "$TMP_LHA"
+}
+
 # 判断 $1:$2 能否被绑定。qBittorrent 就监听在这个地址上，
 # 用真实 bind 探测比“能否连上”更贴近实际语义（监听中的端口一定 bind 失败）。
 # 带 SO_REUSEADDR 与 qBittorrent 行为一致：TIME_WAIT 残留不会误判成占用。
@@ -395,9 +438,9 @@ Session\TempPath=/vol1/@appshare/qbittorrent/temp/
 [Preferences]
 General\Locale=zh_CN
 [WebUI]
-Address=127.0.0.1
+Address=0.0.0.0
 Port=${WEBUI_PORT}
-LocalHostAuth=false
+LocalHostAuth=true
 Username=admin
 Password_PBKDF2=${BOOT_PASS_HASH}
 AlternativeUIEnabled=true
@@ -406,6 +449,74 @@ RootFolder=${TRIM_APPDEST}/ui/vuetorrent
 FileLogger\Backup=false
 EOF
         unset BOOT_PASS_HASH
+    fi
+
+    # 保证 [WebUI] 段里有一个「qBittorrent 认」的 Web API Key：网关用它替浏览器
+    # 完成 /api/v2 鉴权（免登录不再依赖「跳过身份验证」开关），MCP 也用它调 API。
+    #
+    # 格式是硬约束：qBittorrent 5.3 的 Utils::APIKey::isValid() 要求
+    # `qbt_` + 28 位（src/base/utils/apikey.cpp），前缀或长度不符时它会直接
+    # 忽略这个配置项，Bearer 鉴权恒 401/403。网关对这种情况有熔断（退回原行为），
+    # 但用户看到的就是「免登录又失效了」，所以这里不但要补齐，还要把历史版本
+    # 生成的不合规 Key（32 位、无前缀）换掉。
+    #
+    # 识别必须与 gateway/internal/qbtconf.ParseAPIKey 一致：[WebUI] 段内的
+    # APIKey= / WebAPIKey=，以及历史写法 WebUI\APIKey= / WebUI\WebAPIKey=
+    # （后两者散落在任意段）。漏认一种就会再生成一个 Key，两个并存时读到哪个
+    # 取决于解析顺序，会让鉴权时好时坏。
+    CUR_API_KEY=$(read_config_api_key)
+
+    if printf '%s' "$CUR_API_KEY" | grep -qE '^qbt_[A-Za-z0-9]{28}$'; then
+        # 已有合规 Key（可能是用户在面板里自己生成的），保持不动
+        unset CUR_API_KEY
+    else
+        API_KEY="qbt_$(head -c 48 /dev/urandom 2>/dev/null | base64 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 28)"
+        if [ "${#API_KEY}" -ne 32 ]; then
+            API_KEY="qbt_$(printf '%s%s' "$RANDOM$RANDOM$RANDOM" "$RANDOM$RANDOM$RANDOM" | tr -dc 'a-zA-Z0-9' | head -c 28)"
+        fi
+        if [ "${#API_KEY}" -ne 32 ]; then
+            echo "警告：无法生成 Web API Key（/dev/urandom 不可用），浏览器侧免登录将退回「跳过身份验证」开关" >> "$LOG_FILE"
+            unset API_KEY CUR_API_KEY
+        else
+            TMPKEY="$CONFIG_FILE.qbkey"
+            awk -v k="$API_KEY" '
+                /^[ \t]*\[WebUI\][ \t]*$/ {
+                    print
+                    print "APIKey=" k
+                    in_webui = 1
+                    section = 1
+                    next
+                }
+                /^\[/ { in_webui = 0; print; next }
+                in_webui && /^[ \t]*(APIKey|WebAPIKey)=/ { next }
+                /^[ \t]*WebUI\\(APIKey|WebAPIKey)=/ { print "WebUI\\APIKey=" k; next }
+                { print }
+                END {
+                    # 5.x 只认 [WebUI] 段内的裸键；只有历史 WebUI\xxx 写法时，
+                    # 上面虽然替换了旧值，还得补一份段内写法，否则 qBittorrent 读不到。
+                    if (!section) { print ""; print "[WebUI]"; print "APIKey=" k }
+                }
+            ' "$CONFIG_FILE" > "$TMPKEY" 2>/dev/null
+            awk_rc=$?
+            if [ "$awk_rc" -ne 0 ] || [ ! -s "$TMPKEY" ]; then
+                rm -f "$TMPKEY" 2>/dev/null
+                echo "警告：生成 Web API Key 时改写配置失败（awk rc=$awk_rc）" >> "$LOG_FILE"
+            else
+                sync 2>/dev/null
+                if mv -f "$TMPKEY" "$CONFIG_FILE" 2>/dev/null; then
+                    if [ -n "$CUR_API_KEY" ]; then
+                        echo "已替换不合规的 Web API Key（旧值前缀/长度不符合 qBittorrent 5.3 要求）" >> "$LOG_FILE"
+                    else
+                        echo "已为 qBittorrent 生成 Web API Key（网关代浏览器鉴权 + MCP 共用）" >> "$LOG_FILE"
+                    fi
+                else
+                    rm -f "$TMPKEY" 2>/dev/null
+                    echo "警告：Web API Key 已生成但无法写回配置（$CONFIG_FILE）" >> "$LOG_FILE"
+                fi
+            fi
+            unset API_KEY TMPKEY awk_rc
+        fi
+        unset CUR_API_KEY
     fi
 
     SAVE_PATH=$(grep -E "(Session\\\\DefaultSavePath|Downloads\\\\SavePath)=" "$CONFIG_FILE" 2>/dev/null | head -1 | cut -d'=' -f2-)
@@ -502,6 +613,54 @@ EOF
         printf '%s\n' "$NEW_LOG" | tail -20 >> "$TRIM_TEMP_LOGFILE"
         rm -f "$PID_FILE"
         exit 1
+    fi
+
+    # ---- 免登录自检 ----
+    # 默认的 LocalHostAuth=true 意味着「本机也要认证」，此时免登录完全依赖网关
+    # 注入 Web API Key。Key 若被 qBittorrent 判为非法（旧版本生成的 32 位 Key、
+    # 用户手动改坏、配置被重置等），网关会熔断回落到原行为，用户就会被卡在登录页
+    # 且不知道原因。这里主动探测一次：明确被拒就把 LocalHostAuth 退回 false
+    # （恢复旧行为 = 至少本机能进）并重启一次，把「打不开」降级成「免登录失效」。
+    if [ -x "$GATEWAY_BIN" ] && [ "$(read_localhost_auth)" = "true" ]; then
+        KEY_FOR_CHECK=$(read_config_api_key)
+        KEY_RC=1   # 1=无法判断（连不上/超时），保守起见不动配置
+        if [ -n "$KEY_FOR_CHECK" ]; then
+            # qBittorrent 刚起来，WebUI 可能还没监听，最多重试约 2s
+            tries=0
+            while [ $tries -lt 8 ]; do
+                "$GATEWAY_BIN" verify-api-key "$WEBUI_PORT" "$KEY_FOR_CHECK" > /dev/null 2>&1
+                KEY_RC=$?
+                [ $KEY_RC -ne 1 ] && break
+                sleep 0.25
+                tries=$((tries + 1))
+            done
+        else
+            KEY_RC=2   # 根本没 Key，网关无从注入
+        fi
+        if [ $KEY_RC -eq 2 ]; then
+            echo "$(date '+%Y-%m-%d %H:%M:%S') - Web API Key 未被 qBittorrent 接受（或缺失），已把 LocalHostAuth 退回 false 并重启 qBittorrent，避免把用户锁在登录页" >> "$LOG_FILE"
+            set_localhost_auth "false"
+            kill "$PID" 2> /dev/null || true
+            elapsed=0
+            while ps -p "$PID" > /dev/null 2>&1 && [ $elapsed -lt 20 ]; do
+                sleep 0.25
+                elapsed=$((elapsed + 1))
+            done
+            if ps -p "$PID" > /dev/null 2>&1; then
+                kill -9 "$PID" 2> /dev/null || true
+            fi
+            clean_stale_lockfile
+            "$BIN_DIR/qbittorrent-nox" \
+                --confirm-legal-notice \
+                --profile="${DATA_DIR}" \
+                --webui-port="$WEBUI_PORT" \
+                >> "$LOG_FILE" 2>&1 &
+            PID=$!
+            echo $PID > "$PID_FILE"
+            sleep 0.5
+            # 代理只在上游就绪后才转发，重启 qBittorrent 不会让它退出
+        fi
+        unset KEY_FOR_CHECK KEY_RC tries
     fi
 
     echo "${APP_NAME} started (PID: $PID)"

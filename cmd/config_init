@@ -48,8 +48,10 @@ if [ -f "$CONFIG_FILE" ]; then
 fi
 
 echo "wizard_ui_type=${CURRENT_UI_TYPE}"
-# SSO 模式：用户名字段默认留空表示"保持不变"，避免误覆盖当前凭证
-echo "wizard_username="
+# 用户名回显当前值（可读），密码永远留空表示"保持不变"。
+# 判定「改没改」由 config_callback 与凭据记录比较完成，回显当前用户名不会
+# 造成覆盖：即使原样提交，写入值与 conf 现值相同。
+echo "wizard_username=${CURRENT_USERNAME}"
 echo "wizard_has_credentials=${HAS_CREDENTIALS}"
 
 echo "Current configuration: UI=${CURRENT_UI_TYPE}, Username=${CURRENT_USERNAME}, HasCredentials=${HAS_CREDENTIALS}"

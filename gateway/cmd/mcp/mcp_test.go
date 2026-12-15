@@ -5,8 +5,10 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -136,7 +138,7 @@ func TestBlockedEndpoints(t *testing.T) {
 func TestToolAppInfo(t *testing.T) {
 	resetState(t)
 	stubQBT(t, func(_, path string) (int, any) {
-		if strings.Contains(path, "webuiVersion") {
+		if strings.Contains(path, "webapiVersion") {
 			return 200, "2.36.1"
 		}
 		return 200, "5.0.3"
@@ -565,6 +567,52 @@ func TestHTTPRoutes(t *testing.T) {
 	}
 }
 
+// TestHTTPClientInterop：常见 AI 客户端（Codex / OpenClaw / QwenPaw / Hermes 等）
+// 对接时最容易踩的三处 HTTP 细节——地址尾斜杠、DELETE 会话终止、分块传输请求体。
+func TestHTTPClientInterop(t *testing.T) {
+	resetState(t)
+	_, ts := newTestServer(t)
+
+	// 1) 有人把地址填成 .../mcp/，不能因此全 404
+	resp, err := ts.Client().Post(ts.URL+"/mcp/", "application/json",
+		strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"result"`) {
+		t.Fatalf("POST /mcp/ = %d %s", resp.StatusCode, body)
+	}
+
+	// 2) DELETE 表示结束会话；本服务不签发 Mcp-Session-Id，按规范回 405 而非 501
+	req, _ := http.NewRequest(http.MethodDelete, ts.URL+"/mcp", nil)
+	resp, err = ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("DELETE /mcp = %d", resp.StatusCode)
+	}
+
+	// 3) 分块传输（无 Content-Length）的请求体必须能解析
+	req, _ = http.NewRequest(http.MethodPost, ts.URL+"/mcp",
+		io.NopCloser(strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"ping"}`)))
+	req.Header.Set("Content-Type", "application/json")
+	req.ContentLength = -1
+	req.TransferEncoding = []string{"chunked"}
+	resp, err = ts.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ = io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.Contains(string(body), `"result"`) {
+		t.Fatalf("chunked POST = %d %s", resp.StatusCode, body)
+	}
+}
+
 func TestBodyLimits(t *testing.T) {
 	resetState(t)
 	s, ts := newTestServer(t)
@@ -672,6 +720,81 @@ func TestAPIKeyCacheAndRotation(t *testing.T) {
 	}
 	if got := apiKey(); got != "second" {
 		t.Fatalf("轮换后 apiKey = %q", got)
+	}
+}
+
+func TestRealQbtAPICarriesAPIKey(t *testing.T) {
+	resetState(t)
+	auth := make(chan string, 4)
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		auth <- r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`"v5.3.1"`))
+	}))
+	defer up.Close()
+	u, err := url.Parse(up.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	webuiPort = port
+
+	// 有 Key：必须带上 Bearer，用户关掉「本地免认证」后 MCP 才不至于全 403
+	conf := filepath.Join(t.TempDir(), "qBittorrent.conf")
+	if err := os.WriteFile(conf, []byte("[WebUI]\nAPIKey=secret-key\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	configPath = conf
+	if status, _ := realQbtAPI(http.MethodGet, "/api/v2/app/version", nil, nil); status != http.StatusOK {
+		t.Fatalf("status = %d", status)
+	}
+	if got := <-auth; got != "Bearer secret-key" {
+		t.Fatalf("出站 Authorization = %q, want Bearer secret-key", got)
+	}
+
+	// 调用方自己指定了 Authorization：不覆盖
+	realQbtAPI(http.MethodGet, "/api/v2/app/version", nil, map[string]string{"Authorization": "Bearer other"})
+	if got := <-auth; got != "Bearer other" {
+		t.Fatalf("显式 Authorization 被覆盖: %q", got)
+	}
+
+	// 没有 Key：保持裸请求，别给老版本塞它不认识的凭据
+	resetState(t)
+	webuiPort = port
+	configPath = ""
+	realQbtAPI(http.MethodGet, "/api/v2/app/version", nil, nil)
+	if got := <-auth; got != "" {
+		t.Fatalf("无 Key 时不该带 Authorization, got %q", got)
+	}
+
+	// Key 与 qBittorrent 实际不符（配置被手改）：401 之后退回裸请求，
+	// 本地免认证开着就还能干活，不能从「能用」变成「不能用」。
+	reject := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		_, _ = w.Write([]byte(`"v5.3.1"`))
+	}))
+	defer reject.Close()
+	ru, err := url.Parse(reject.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rejectPort, err := strconv.Atoi(ru.Port())
+	if err != nil {
+		t.Fatal(err)
+	}
+	webuiPort = rejectPort
+	configPath = conf
+	apiKeyCache.mu.Lock()
+	apiKeyCache.valid = false
+	apiKeyCache.mu.Unlock()
+	if status, _ := realQbtAPI(http.MethodGet, "/api/v2/app/version", nil, nil); status != http.StatusOK {
+		t.Fatalf("Key 不匹配时应退回裸请求，status = %d", status)
 	}
 }
 

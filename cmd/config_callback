@@ -27,6 +27,15 @@ else
     HAVE_LOCK_LIB=0
 fi
 
+# WebUI 凭据的「上次写入记录」：让应用设置与 qB 自己的 WebUI 两个入口都能改
+# 账号密码，靠记录区分「用户真的改了」和「飞牛把旧值回放了一遍」。
+# shellcheck source=webui_cred.sh
+if . "${CMD_DIR}/webui_cred.sh" 2>/dev/null; then
+    HAVE_CRED_LIB=1
+else
+    HAVE_CRED_LIB=0
+fi
+
 echo "正在应用 qBittorrent 配置..."
 
 UI_TYPE="${wizard_ui_type:-vuetorrent}"
@@ -45,7 +54,10 @@ case "$UI_TYPE" in
         ;;
 esac
 WEBUI_ADDRESS="0.0.0.0"
-LOCALHOST_AUTH="false"
+# 缺键时补的默认值：true = 「不跳过本机认证」（界面上的取消勾选）。
+# 免登录由网关的 Web API Key 完成，不再需要把 8080 对本机所有进程敞开；
+# 配置里已有该键时一律保留用户的选择。
+LOCALHOST_AUTH="true"
 
 # 管理员用户名
 WIZARD_USERNAME="${wizard_username:-}"
@@ -62,6 +74,40 @@ if [ -n "$WIZARD_PASSWORD" ]; then
     if [ -n "$GATEWAY_BIN" ] && [ -x "$GATEWAY_BIN" ]; then
         WIZARD_PASS_HASH=$(printf '%s' "${WIZARD_PASSWORD}" | "$GATEWAY_BIN" password-hash 2>/dev/null || echo "")
     fi
+fi
+
+# ---------------------------------------------------------------------------
+# 决定这一次要不要改写 WebUI 账号密码（后写者赢）
+#
+# 飞牛会把安装/上次保存的向导值一直回放给本脚本，所以「向导值非空」不等于
+# 「用户刚改了密码」。真正的判据是与记录文件里的值比较：
+#   相同 → 用户没在应用设置里改，conf 里的现值（可能刚在 VueTorrent 的
+#          WebUI 里改过）保持不动；
+#   不同 → 用户确实改了，写入并更新记录。
+# 记录缺失（老版本升级上来）时只补种、本次不改，避免把 WebUI 里改的密码覆盖掉。
+# ---------------------------------------------------------------------------
+APPLY_USERNAME=""
+APPLY_PASS_HASH=""
+CRED_SEEDED=0
+if [ "$HAVE_CRED_LIB" = "1" ]; then
+    webui_cred_decide "$CONFIG_FILE" "$WIZARD_USERNAME" "$WIZARD_PASS_HASH"
+else
+    # 没有记录工具（理论上不会发生）时退回旧行为：填了就写
+    APPLY_USERNAME="$WIZARD_USERNAME"
+    APPLY_PASS_HASH="$WIZARD_PASS_HASH"
+fi
+
+if [ -n "$APPLY_USERNAME" ]; then
+    echo "WebUI 用户名将更新为: $APPLY_USERNAME"
+fi
+if [ -n "$APPLY_PASS_HASH" ]; then
+    echo "WebUI 密码将更新（应用设置里填入了新密码）"
+fi
+if [ "$CRED_SEEDED" = "1" ]; then
+    echo "提示：已按当前配置建立 WebUI 凭据记录，本次保存不改动账号密码；如需变更请再保存一次"
+fi
+if [ -z "$APPLY_USERNAME$APPLY_PASS_HASH" ] && [ "$CRED_SEEDED" = "0" ]; then
+    echo "WebUI 账号密码保持不变（未在应用设置里修改）"
 fi
 
 WAS_RUNNING=false
@@ -99,7 +145,7 @@ if [ -f "$CONFIG_FILE" ]; then
     # 现在两种写法都改：有 [WebUI] 段就改段内裸键，并清掉段内的 WebUI\ 死键；
     # 纯历史配置继续改带前缀的键。缺键补进各自所在的段，绝不追加到文件末尾。
     awk -v alt_ui="${ALT_UI_ENABLED}" -v addr="${WEBUI_ADDRESS}" -v lha="${LOCALHOST_AUTH}" \
-        -v wizard_user="${WIZARD_USERNAME}" -v wizard_pass="${WIZARD_PASS_HASH}" \
+        -v wizard_user="${APPLY_USERNAME}" -v wizard_pass="${APPLY_PASS_HASH}" \
         -v root="${TRIM_APPDEST}/ui/vuetorrent" '
         function flush_webui() {
             if (!w_alt)  { print "AlternativeUIEnabled=" alt_ui; w_alt = 1 }
@@ -154,7 +200,10 @@ if [ -f "$CONFIG_FILE" ]; then
                     next
                 }
                 if ($0 ~ /^[ \t]*LocalHostAuth=/) {
-                    if (!w_lha) { print "LocalHostAuth=" lha; w_lha = 1 }
+                    # 免登录已由网关的 Web API Key 承担，这里不再强制改写：
+                    # 用户在 WebUI 里勾选/取消勾选是明确偏好，保存设置不该把它改回去；
+                    # 只有缺键时才补默认值 lha（=true，即「不跳过本机认证」）。
+                    if (!w_lha) { print $0; w_lha = 1 }
                     next
                 }
                 if ($0 ~ /^[ \t]*Username=/) {
@@ -194,7 +243,7 @@ if [ -f "$CONFIG_FILE" ]; then
                     next
                 }
                 if ($0 ~ /^WebUI\\LocalHostAuth=/) {
-                    if (!p_lha) { print "WebUI\\LocalHostAuth=" lha; p_lha = 1 }
+                    if (!p_lha) { print $0; p_lha = 1 }
                     next
                 }
                 if ($0 ~ /^WebUI\\Username=/) {
@@ -244,6 +293,13 @@ if [ -f "$CONFIG_FILE" ]; then
         echo "警告：配置合并结果为空，保留原配置未改动" >&2
     fi
     [ "$HAVE_LOCK_LIB" = "1" ] && qbt_unlock
+
+    # 记录「应用侧这次真正写进去的值」。之后保存设置只有向导值再变化才会写，
+    # 因此不会覆盖用户在 qBittorrent 自己的 WebUI 里改的账号密码。
+    if [ "$HAVE_CRED_LIB" = "1" ] && [ -n "$APPLY_USERNAME$APPLY_PASS_HASH" ]; then
+        webui_cred_commit "$APPLY_USERNAME" "$APPLY_PASS_HASH"
+        echo "WebUI 凭据记录已更新"
+    fi
     echo "qBittorrent配置文件已更新"
 else
     echo "警告：配置文件不存在，将在首次启动时创建"

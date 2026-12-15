@@ -93,8 +93,8 @@ func (gw *Gateway) injectScript() []byte {
 
 // renderInjectTemplate 单次扫描渲染 inject 模板；两个 %s 都是应用路径前缀。
 func renderInjectTemplate(tmpl string) []byte {
-	args := [...]string{appPrefix, appPrefix}
-	out := make([]byte, 0, len(tmpl)+2*len(appPrefix))
+	args := [...]string{appPrefix}
+	out := make([]byte, 0, len(tmpl)+len(appPrefix))
 	next := 0
 	for i := 0; i < len(tmpl); i++ {
 		ch := tmpl[i]

@@ -28,6 +28,14 @@ MAIN_SCRIPT="${CMD_DIR}/main"
 # shellcheck source=profile_acl.sh
 . "${CMD_DIR}/profile_acl.sh" 2>/dev/null || true
 
+# WebUI 凭据的「上次写入记录」（见 cmd/webui_cred.sh）
+# shellcheck source=webui_cred.sh
+if . "${CMD_DIR}/webui_cred.sh" 2>/dev/null; then
+    HAVE_CRED_LIB=1
+else
+    HAVE_CRED_LIB=0
+fi
+
 QBT_LOCK_OWNER_TAG="upgrade_callback"
 
 # 备份在shares目录（多卷系统优先使用系统共享路径）
@@ -136,10 +144,12 @@ if [ -f "$CONFIG_FILE" ]; then
         { if ($0 ~ /^\[/) { in_webui = ($0 ~ /^\[WebUI\][ \t]*$/); print; next } }
         in_webui && /^[ \t]*RootFolder=/ { print "RootFolder=" root; next }
         in_webui && /^[ \t]*Address=/ { print "Address=0.0.0.0"; next }
-        in_webui && /^[ \t]*LocalHostAuth=/ { print "LocalHostAuth=false"; next }
+        # 新默认：不跳过本机认证。免登录由网关注入 Web API Key 完成；
+        # 存量安装若 Key 失效，cmd/main 的启动自检会自动退回 false。
+        in_webui && /^[ \t]*LocalHostAuth=/ { print "LocalHostAuth=true"; next }
         /^WebUI\\RootFolder=/ { print "WebUI\\RootFolder=" root; next }
         /^WebUI\\Address=/ { print "WebUI\\Address=0.0.0.0"; next }
-        /^WebUI\\LocalHostAuth=/ { print "WebUI\\LocalHostAuth=false"; next }
+        /^WebUI\\LocalHostAuth=/ { print "WebUI\\LocalHostAuth=true"; next }
         { print }
     ' "$CONFIG_FILE" > "$TMP_UP"
     mv "$TMP_UP" "$CONFIG_FILE"
@@ -175,7 +185,7 @@ General\Locale=zh_CN
 [WebUI]
 Address=0.0.0.0
 Port=8080
-LocalHostAuth=false
+LocalHostAuth=true
 Username=admin
 Password_PBKDF2=${UPGRADE_PASS_HASH}
 AlternativeUIEnabled=true
@@ -207,7 +217,7 @@ General\Locale=zh_CN
 [WebUI]
 Address=0.0.0.0
 Port=8080
-LocalHostAuth=false
+LocalHostAuth=true
 Username=admin
 Password_PBKDF2=${UPGRADE_PASS_HASH}
 AlternativeUIEnabled=true
@@ -215,6 +225,18 @@ RootFolder=${TRIM_APPDEST}/ui/vuetorrent
 EOF
         unset UPGRADE_PASS_HASH
         echo "默认配置已创建"
+    fi
+fi
+
+# 升级不改动 WebUI 账号密码（上面只强制 RootFolder/Address/LocalHostAuth）。
+# 但要把「上次写入记录」一起带过去：老版本没有这个文件，缺失时按当前 conf 补种，
+# 否则下一次保存应用设置会被判成「首次建立记录」而跳过用户的修改意图。
+if [ "$HAVE_CRED_LIB" = "1" ] && [ -f "$CONFIG_FILE" ]; then
+    if ! webui_mark_exists; then
+        webui_mark_seed_from_conf "$CONFIG_FILE"
+        echo "已按当前配置建立 WebUI 凭据记录"
+    else
+        echo "WebUI 凭据记录已存在，保持不变"
     fi
 fi
 

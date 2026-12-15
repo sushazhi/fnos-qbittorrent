@@ -15,6 +15,7 @@ const gatewayUsage = `用法:
   qbittorrent-gateway password-hash [<password>]
   qbittorrent-gateway password-check <password> <hash>
   qbittorrent-gateway probe-port <addr> <port>
+  qbittorrent-gateway verify-api-key <port> <key>
   qbittorrent-gateway -h | --help
 
 兼容旧的位置参数形式（argv[1] 不是已知子命令时按 run 处理）:
@@ -41,6 +42,8 @@ func main() {
 		os.Exit(cmdPasswordCheck(rest))
 	case "probe-port":
 		os.Exit(cmdProbePort(rest))
+	case "verify-api-key":
+		os.Exit(cmdVerifyAPIKey(rest))
 	case "-h", "--help":
 		fmt.Fprint(os.Stdout, gatewayUsage)
 		os.Exit(0)

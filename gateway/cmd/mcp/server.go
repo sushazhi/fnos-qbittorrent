@@ -86,17 +86,27 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.handleGet(w, r)
 	case http.MethodPost:
 		s.handlePost(w, r)
+	case http.MethodDelete:
+		// 本服务不签发 Mcp-Session-Id，没有会话可终止。规范要求「不支持会话管理」
+		// 时回 405；早先回 501，个别客户端会当成服务端故障而不是「无会话」。
+		w.Header().Set("Content-Length", "0")
+		w.WriteHeader(http.StatusMethodNotAllowed)
 	default:
 		w.Header().Set("Content-Length", "0")
 		w.WriteHeader(http.StatusNotImplemented)
 	}
 }
 
+// isMcpPath 判断请求是否打到 /mcp（容忍客户端把地址写成 /mcp/）。
+func isMcpPath(p string) bool {
+	return strings.TrimRight(p, "/") == "/mcp"
+}
+
 // handleGet：Streamable HTTP 下服务端不主动推送（无 SSE），GET 一律 405。
 func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path == "/mcp" {
+	if isMcpPath(r.URL.Path) {
 		s.rpcError(w, http.StatusMethodNotAllowed, -32000,
-			"本服务仅支持 POST /mcp（Streamable HTTP，无 SSE 推送）")
+			"本服务仅支持 POST /mcp（Streamable HTTP，无 SSE 推送；OpenClaw 等客户端请显式指定 streamable-http 传输）")
 		return
 	}
 	s.sendJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
@@ -104,7 +114,7 @@ func (s *Server) handleGet(w http.ResponseWriter, r *http.Request) {
 
 // handlePost：鉴权 → 请求体校验 → JSON-RPC 分发。
 func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/mcp" {
+	if !isMcpPath(r.URL.Path) {
 		s.sendJSON(w, http.StatusNotFound, map[string]any{"error": "not found"})
 		return
 	}
@@ -117,25 +127,40 @@ func (s *Server) handlePost(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// 与 Python 版一致：没有 Content-Length（chunked）或长度为 0 都按
-	// 「空 body」处理，最终表现为 JSON 解析失败。
-	if r.ContentLength < 0 || r.ContentLength == 0 {
-		w.Header().Set("Connection", "close")
-		s.rpcError(w, http.StatusBadRequest, -32700, "Parse error: 请求体不是合法 JSON")
-		return
-	}
-	if r.ContentLength > maxBodyBytes {
+	// 请求体读取。ContentLength < 0 表示分块传输（chunked，无 Content-Length），
+	// 不能当成空 body 丢掉：curl --data-binary @-、fetch(ReadableStream) 这类
+	// 流式发 JSON 的客户端全靠这条路径，早先会直接 400 Parse error 连不上。
+	var raw []byte
+	switch {
+	case r.ContentLength > maxBodyBytes:
 		w.Header().Set("Connection", "close")
 		s.sendJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "请求体过大"})
 		return
-	}
-
-	raw := make([]byte, r.ContentLength)
-	if _, err := io.ReadFull(r.Body, raw); err != nil {
-		// 客户端中途断开：已完成部分读取也不能当完整请求处理
+	case r.ContentLength > 0:
+		raw = make([]byte, r.ContentLength)
+		if _, err := io.ReadFull(r.Body, raw); err != nil {
+			// 客户端中途断开：已完成部分读取也不能当完整请求处理
+			w.Header().Set("Connection", "close")
+			s.rpcError(w, http.StatusBadRequest, -32700, "Parse error: 请求体不是合法 JSON")
+			return
+		}
+	case r.ContentLength == 0:
 		w.Header().Set("Connection", "close")
 		s.rpcError(w, http.StatusBadRequest, -32700, "Parse error: 请求体不是合法 JSON")
 		return
+	default: // 分块：读完为止（封顶 maxBodyBytes+1 用于判定超限）
+		var err error
+		raw, err = io.ReadAll(io.LimitReader(r.Body, maxBodyBytes+1))
+		if err != nil || len(raw) == 0 {
+			w.Header().Set("Connection", "close")
+			s.rpcError(w, http.StatusBadRequest, -32700, "Parse error: 请求体不是合法 JSON")
+			return
+		}
+		if len(raw) > maxBodyBytes {
+			w.Header().Set("Connection", "close")
+			s.sendJSON(w, http.StatusRequestEntityTooLarge, map[string]any{"error": "请求体过大"})
+			return
+		}
 	}
 
 	var probe any

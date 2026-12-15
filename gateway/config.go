@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/sushazhi/fnos-qbittorrent/gateway/internal/qbtconf"
 )
@@ -21,6 +22,8 @@ var (
 	confReSectionRoot  = regexp.MustCompile(`(?m)^[ \t]*RootFolder=(.*)$`)
 	confReLegacyAltUI  = regexp.MustCompile(`(?m)^[ \t]*WebUI\\AlternativeUIEnabled=(\w+)`)
 	confReLegacyRoot   = regexp.MustCompile(`(?m)^[ \t]*WebUI\\RootFolder=(.*)$`)
+	// LocalHostAuth：true = 本机也要认证（界面上的取消勾选），false = 跳过。
+	confReLocalHostAuth = regexp.MustCompile(`(?m)^[ \t]*(?:WebUI\\)?LocalHostAuth[ \t]*=[ \t]*(\S+)[ \t]*$`)
 )
 
 // confNormalizeNewlines 把 CRLF / CR 统一成 LF。
@@ -208,6 +211,60 @@ func setConfValue(cfg, key, value string) string {
 	return strings.Join(out, "\n")
 }
 
+// confValue 读配置文本里某个键在 [BitTorrent] / [Preferences] 段内的值。
+// 只读本应用会写的段，避免同名键跨段误读；取不到返回空串。
+func confValue(cfg, key string) string {
+	section := ""
+	for _, line := range strings.Split(confNormalizeNewlines(cfg), "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "[") {
+			section = strings.Trim(trimmed, "[]")
+			continue
+		}
+		if section != "BitTorrent" && section != "Preferences" {
+			continue
+		}
+		if strings.HasPrefix(trimmed, key+"=") {
+			return strings.TrimSpace(strings.TrimPrefix(trimmed, key+"="))
+		}
+	}
+	return ""
+}
+
+// confWriteMu 保护 qBittorrent.conf 的「读 → 改 → 写」三步。
+// 网关里有多条路径会改同一份配置（set-save-path、set-pref-path、setPreferences
+// 同步兜底），不加锁时并发请求会互相覆盖：A 读到旧内容、B 也读到旧内容，
+// 谁后写谁赢，另一条的改动就丢了。qBittorrent 自己也在写这份文件，那是跨进程的
+// 事，不在本锁职责内，但至少网关内部不再自相踩踏。
+var confWriteMu sync.Mutex
+
+// updateConfigText 原子地完成一次配置读改写：callback 拿到当前全文（读不到时
+// 传入空串），返回新全文；返回空串表示「不改」。
+// 写失败时保留原文件不动（先写临时文件再改名，避免写一半把配置写坏）。
+// 返回 (是否改动, error)。
+func (gw *Gateway) updateConfigText(callback func(current string) string) (bool, error) {
+	confWriteMu.Lock()
+	defer confWriteMu.Unlock()
+	if gw.configPath == "" {
+		return false, nil
+	}
+	current, _ := gw.readConfigText()
+	next := callback(current)
+	if next == "" || next == current {
+		return false, nil
+	}
+	tmp := gw.configPath + ".tmp"
+	if err := os.WriteFile(tmp, []byte(next), 0o644); err != nil {
+		_ = os.Remove(tmp)
+		return false, err
+	}
+	if err := os.Rename(tmp, gw.configPath); err != nil {
+		_ = os.Remove(tmp)
+		return false, err
+	}
+	return true, nil
+}
+
 // readConfigText 读取配置文件全文（换行已归一）。
 //
 // 配置路径为空或读失败时返回 ("", false)，调用方降级为「无配置」而不是报错：
@@ -257,13 +314,62 @@ func (gw *Gateway) uiSignature() string {
 	return sig
 }
 
-// webAPIKey 读取 qBittorrent.conf 里的 Web API Key（调用频率低，不缓存）。
+// webAPIKey 读取 qBittorrent.conf 里的 Web API Key。
+//
+// 现在它是转发路径上的热数据（每个 /api/v2 请求都要问一次，用来给浏览器
+// 代认证），必须按配置文件 mtime 缓存，不能每个请求都读盘；mtime 一变
+// （面板里轮换、手工改）立刻重读，不用重启网关。
+//
+// 读盘失败时沿用上次结果而不是清空：配置目录一时读不到不该让所有 API
+// 突然变成 401。
 func (gw *Gateway) webAPIKey() string {
-	txt, ok := gw.readConfigText()
-	if !ok {
+	if gw.configPath == "" {
 		return ""
 	}
-	return parseConfigAPIKey(txt)
+	info, err := os.Stat(gw.configPath)
+	if err != nil {
+		return gw.cachedAPIKey()
+	}
+	mtime := info.ModTime()
+
+	gw.apiKeyMu.Lock()
+	defer gw.apiKeyMu.Unlock()
+	if !gw.apiKeyAt.IsZero() && mtime.Equal(gw.apiKeyAt) {
+		return gw.apiKeyVal
+	}
+	txt, ok := gw.readConfigText()
+	if !ok {
+		return gw.apiKeyVal
+	}
+	gw.apiKeyVal = parseConfigAPIKey(txt)
+	gw.apiKeyAt = mtime
+	return gw.apiKeyVal
+}
+
+// cachedAPIKey 只读缓存值，供读配置失败时降级使用。
+func (gw *Gateway) cachedAPIKey() string {
+	gw.apiKeyMu.Lock()
+	defer gw.apiKeyMu.Unlock()
+	return gw.apiKeyVal
+}
+
+// localHostAuthEnabled 判断配置里的 WebUI/LocalHostAuth 是否为 true
+// （true = 「不跳过本机认证」，即界面上的取消勾选）。
+//
+// 用途只有一个：决定还要不要试「用配置里的用户名 + 空密码登录」这条兜底。
+// LocalHostAuth=true 时这条路径必然失败，而 qBittorrent 会把每次失败计入
+// 封禁次数（默认 5 次封 IP），试一次就等于给 127.0.0.1 记一笔，比不试更糟。
+// 读不到配置时按 qBittorrent 的默认值 true 处理：宁可少试，不可多记。
+func (gw *Gateway) localHostAuthEnabled() bool {
+	txt, ok := gw.readConfigText()
+	if !ok {
+		return true
+	}
+	re := confReLocalHostAuth
+	if m := re.FindStringSubmatch(txt); m != nil {
+		return !strings.EqualFold(strings.TrimSpace(m[1]), "false")
+	}
+	return true
 }
 
 // isStaticCacheable 判断请求是否可进静态资源缓存。

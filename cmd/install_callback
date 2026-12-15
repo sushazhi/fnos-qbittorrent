@@ -75,10 +75,30 @@ fi
 if ! chmod +x "$BIN_DIR/qbittorrent-nox" 2>/dev/null; then
     echo "Warning: Failed to set executable permission on qbittorrent-nox" > "$TRIM_TEMP_LOGFILE"
 fi
+# WebUI 凭据的记录工具（见 cmd/webui_cred.sh 顶部说明）
+# shellcheck source=webui_cred.sh
+if . "${CALLBACK_DIR}/webui_cred.sh" 2>/dev/null; then
+    HAVE_CRED_LIB=1
+else
+    HAVE_CRED_LIB=0
+fi
+
 # 生成密码哈希（优先用户提供的密码；否则自动生成强随机内部凭证，避免使用公开默认密码）
 # 通过 stdin 传入密码（避免在 ps 中暴露命令行参数）
+#
+# 但覆盖安装 / 重装时，conf 里已有的密码一律保留：每次安装都重新生成随机密码会
+# 让用户和所有外部客户端（MoviePilot、PT 工具等）存的密码集体失效，它们会持续
+# 用旧密码登录，攒够失败次数后还会把 127.0.0.1 封掉（实测 5 次即封 1 小时）。
+# 要改密码请走「飞牛应用设置」或 qBittorrent 自己的 WebUI。
 PASSWORD_HASH=""
-if [ -n "${wizard_password:-}" ]; then
+INSTALL_EXISTING_PASS=""
+if [ "$HAVE_CRED_LIB" = "1" ] && [ -f "$CONFIG_FILE" ]; then
+    INSTALL_EXISTING_PASS=$(webui_conf_get "$CONFIG_FILE" Password_PBKDF2 | head -1)
+fi
+
+if [ -n "$INSTALL_EXISTING_PASS" ]; then
+    echo "Preserving existing WebUI credentials (password not reset on reinstall)"
+elif [ -n "${wizard_password:-}" ]; then
     echo "Generating password hash from user-provided password..."
     PASSWORD_HASH=$(printf '%s' "${wizard_password}" | "$GATEWAY_BIN" password-hash 2>/dev/null || echo "")
     if [ -z "$PASSWORD_HASH" ]; then
@@ -89,7 +109,9 @@ if [ -n "${wizard_password:-}" ]; then
 fi
 
 # 统一网关模式：无用户密码时自动生成随机强密码（SSO 免密，随机凭证仅作安全兜底）
-if [ -z "$PASSWORD_HASH" ]; then
+# 已有密码（覆盖安装 / 重装）时不生成：那串随机值不会被写入，白白在安装日志里
+# 留下「已生成内部凭证」的误导信息。
+if [ -z "$PASSWORD_HASH" ] && [ -z "$INSTALL_EXISTING_PASS" ]; then
     RANDOM_PASS=$(head -c 24 /dev/urandom 2>/dev/null | base64 2>/dev/null | tr -dc 'a-zA-Z0-9' | head -c 24)
     if [ -z "$RANDOM_PASS" ]; then
         RANDOM_PASS="${TRIM_API_TOKEN:-}${RANDOM}${RANDOM}${RANDOM}"
@@ -290,7 +312,10 @@ if [ -f "$CONFIG_FILE" ]; then
                 print "[WebUI]"
                 if (!port_done) print "Port=" cur_port
                 if (!addr_done) print "Address=0.0.0.0"
-                if (!lha_done) print "LocalHostAuth=false"
+                # LocalHostAuth=true 才是「不跳过本机认证」（界面上的取消勾选）。
+                # 免登录已由网关注入 Web API Key 负责，这里不再靠本机免认证兜着：
+                # 关掉它，本机其他进程就不能无密码拿到管理员。
+                if (!lha_done) print "LocalHostAuth=true"
                 if (!alt_done) print "AlternativeUIEnabled=" alt_ui
                 if (alt_ui == "true" && !root_done) print "RootFolder=" root
             }
@@ -348,7 +373,8 @@ else
     done
 
     # SSO 模式：PASSWORD_HASH 已由用户密码或随机内部凭证填充（见上方逻辑）
-    if [ -n "$PASSWORD_HASH" ]; then
+    # 残留配置里已经带密码时绝不覆盖：重装不该把用户/客户端存的密码作废。
+    if [ -n "$PASSWORD_HASH" ] && [ -z "$OLD_PASS" ]; then
         OLD_USER="${wizard_username:-admin}"
         OLD_PASS="$PASSWORD_HASH"
         echo "使用 qBittorrent 内部凭证（SSO 网关免密）"
@@ -378,7 +404,7 @@ General\Locale=zh_CN
 [WebUI]
 Address=0.0.0.0
 Port=8080
-LocalHostAuth=false
+LocalHostAuth=true
 Username=${OLD_USER}
 Password_PBKDF2=${OLD_PASS}
 ClickjackingProtection=false
@@ -399,7 +425,7 @@ General\Locale=zh_CN
 [WebUI]
 Address=0.0.0.0
 Port=8080
-LocalHostAuth=false
+LocalHostAuth=true
 Username=${OLD_USER}
 Password_PBKDF2=${OLD_PASS}
 ClickjackingProtection=false
@@ -414,6 +440,13 @@ CFGEOF
             echo "Unknown UI type: $UI_TYPE"
             ;;
     esac
+fi
+
+# 安装完成时用 conf 的现值补种「上次写入记录」，让之后的保存设置与 WebUI 改密
+# 有正确的比较基准（缺失记录时 config_callback 会保守地只补种不改写）。
+if [ "$HAVE_CRED_LIB" = "1" ] && [ -f "$CONFIG_FILE" ]; then
+    webui_mark_seed_from_conf "$CONFIG_FILE"
+    echo "WebUI credential baseline recorded"
 fi
 
 echo "=================================="

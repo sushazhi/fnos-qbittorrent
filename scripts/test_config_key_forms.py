@@ -143,7 +143,7 @@ def extract_config_callback_awk():
 
 
 def run_config_callback_merge(awk_body, config_text, alt_ui="true",
-                              addr="0.0.0.0", lha="false",
+                              addr="0.0.0.0", lha="true",
                               wizard_user="", wizard_pass="",
                               root="/ui/vuetorrent"):
     """按 cmd/config_callback 的调用方式跑合并 awk（同一个文件传两次）。"""
@@ -432,8 +432,8 @@ def test_upgrade_rewrite():
           re.search(r'^RootFolder=/var/apps/qbittorrent/target/ui/vuetorrent$', webui, re.M) is not None, webui)
     check("G1 5.x 配置 Address 被强制为 0.0.0.0",
           re.search(r'^Address=0\.0\.0\.0$', webui, re.M) is not None, webui)
-    check("G1 5.x 配置 LocalHostAuth 被强制为 false",
-          re.search(r'^LocalHostAuth=false$', webui, re.M) is not None, webui)
+    check("G1 5.x 配置 LocalHostAuth 被强制为 true（不跳过本机认证）",
+          re.search(r'^LocalHostAuth=true$', webui, re.M) is not None, webui)
     check("G1 未产生 WebUI\\ 死键", "WebUI\\" not in out, out)
 
     legacy_stale = LEGACY.replace("WebUI\\Address=0.0.0.0", "WebUI\\Address=127.0.0.1")

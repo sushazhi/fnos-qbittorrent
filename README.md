@@ -15,7 +15,7 @@
 | 功能 | 说明 |
 |------|------|
 | 🌐 **统一网关** | 接入fnOS网关，通过系统地址直接访问，无需配置端口 |
-| 🔓 **自动免登录** | 网关模式下跳过WebUI登录，统一网关已保证身份认证 |
+| 🔓 **自动免登录** | 网关用 qBittorrent 的 Web API Key 替浏览器完成 API 鉴权，与「跳过身份验证」开关、WebUI 密码都无关 |
 | 🎨 **智能适配** | VueTorrent iframe打开，原生WebUI自动弹出新标签页并关闭app窗口 |
 | 📡 **完整BT协议** | 支持BitTorrent v1/v2，DHT/PEX/LSD P2P网络 |
 | 📰 **RSS订阅** | 支持RSS自动下载，订阅管理 |
@@ -67,11 +67,14 @@ VueTorrent 为默认WebUI，如需切换至原生WebUI请在 qBittorrent 设置�
 
 代理与 MCP 服务全部由 Go 实现（`gateway/`，纯静态二进制，**运行时不需要 Python**），
 原 Python 版 `gateway-proxy.py` / `qbt_password.py` / `mcp-server.py` 均已移除；
-口令哈希与端口探测由网关二进制的 `password-hash` / `probe-port` 子命令承担。
+口令哈希、端口探测与 Web API Key 校验由网关二进制的 `password-hash` / `probe-port` / `verify-api-key` 子命令承担。
 
 代理功能：
 - 自动剥离 `/app/qBittorrent-VueTorrent` 路径前缀
-- `LocalHostAuth=false` + 代理从127.0.0.1转发 → 自动跳过WebUI登录
+- 免登录由网关注入 Web API Key 实现：转发 `/api/v2/*` 时带上 `Authorization: Bearer <Web API Key>`，Key 只在服务端使用，也不依赖 `LocalHostAuth`
+- 注入只作用于 `/api/v2/*`（跳过 `auth/*`，静态资源不带 Key）；浏览器送来的 `Authorization` / `X-API-Key` 一律丢弃
+- Key 先探测后使用，被上游拒绝时立即熔断并退回原行为，不会把免登录从可用变不可用
+- 启动自检（`verify-api-key`）：默认「不跳过本机认证」时若 Key 确定失效，自动退回 `LocalHostAuth=false` 并重启一次，避免锁死
 - 拦截 `fetch`/`XMLHttpRequest`/`WebSocket` 中的绝对路径请求
 - 重写HTML中的 `src`/`href`/`action` 绝对路径
 - WebSocket Upgrade 透传（原始TCP双向tunnel）
@@ -151,6 +154,7 @@ go test ./...
 # shell / cmd 层回归（纯标准库，用临时目录与桩程序，无需 NAS 凭据）
 python scripts/test_main_start_recovery.py
 python scripts/test_config_key_forms.py
+python scripts/test_webui_cred.py           # WebUI 账号密码「后写者赢」判定（需要 bash）
 python scripts/test_profile_acl.py
 python scripts/test_version_scheme.py
 python scripts/test_vuetorrent_sync.py
@@ -306,11 +310,61 @@ bash /var/apps/qBittorrent-VueTorrent/cmd/migrate_from_qbittorrent --force
 | 访问地址 | `http://<NAS_IP>:5666/app/qBittorrent-VueTorrent/` |
 | WebUI 监听地址 | `0.0.0.0`（所有 **IPv4** 接口） |
 | WebUI 端口 | `8080` |
-| LocalHostAuth | `false`（允许从非本机发起认证） |
+| LocalHostAuth | `true`（等价于**取消勾选**「对本地主机上的客户端跳过身份验证」；注意配置键与界面语义相反：`true` 才是「本机也要认证」） |
+| Web API Key | 自动生成并写入 `[WebUI]` 段，格式 `qbt_` + 28 位；网关与 MCP 共用，**不要外泄** |
 
-> 🔓 网关模式下无需手动登录，统一网关已保证用户身份认证
+> 🔓 网关模式下无需手动登录：网关用 Web API Key 替浏览器完成 `/api/v2` 鉴权，因此**勾不勾「跳过身份验证」、知不知道 WebUI 密码都不影响**桌面访问。默认值取「不跳过」（`LocalHostAuth=true`），把 `8080` 对本机其他进程也关上；万一 Key 失效，启动自检会自动退回 `false`，不会把人锁在登录页外。
+>
+> 存量安装在**升级时**会把该键对齐到这个默认值（一次性）；之后在 WebUI 里自己改的勾选，安装、保存设置都不会覆盖。
 >
 > ⚠️ **关于 IPv6**：默认监听地址 `0.0.0.0` 仅绑定 IPv4 接口，**无法通过 IPv6 地址访问**。如需 IPv6 访问，在 qBittorrent **设置 → WebUI → IP 地址绑定** 中改为 `*`（或留空，`*` 与留空等价，绑定所有 IPv4 + IPv6 接口），保存后重启应用，即可用 `http://[IPv6地址]:8080/` 访问。详见下方「外部访问」。
+
+### 🔐 免登录的实现与安全前提
+
+qBittorrent 没有「信任上游网关身份」这种模式，它只认自己的 WebUI 会话，所以统一网关认证并不能直接让 WebUI 免登录。本应用的做法是**服务端代认证**：
+
+1. 启动时在 `[WebUI] APIKey=` 写入一个 `qbt_` + 28 位的 Web API Key（已有合规值则不动，历史生成的不合规值会被替换）。
+2. 转发 `/api/v2/*` 时注入 `Authorization: Bearer <Key>`；WebUI 静态文件本身不需要会话，前端只在 API 401/403 时才显示登录页，因此登录页不再出现。
+3. Key 先探测 `/api/v2/app/webapiVersion` 确认可用才注入；被上游 401/403 拒绝时立即熔断 2 分钟并退回原鉴权行为，避免改坏配置后整页报错。
+4. 启动时再自检一次（`qbittorrent-gateway verify-api-key <port> <key>`）：Key 被 qBittorrent 明确拒绝（401/403）就说明「不跳过本机认证 + Key 失效 = 会锁在登录页」，此时自动把 `LocalHostAuth` 改回 `false` 并重启 qBittorrent，把「打不开」降级成「免登录暂时失效」。连不上/超时不算失效，不会去改配置。
+5. 只要 Key 可用，`POST /api/v2/auth/login` 与 `/api/v2/auth/logout` 由网关就地应答（`200 Ok.`），**不转发给 qBittorrent**。点「注销」后弹出的登录框、或直接点它的关闭按钮，都不会变成一次失败登录——否则 qBittorrent 会按失败次数封 IP（默认 5 次），点几下就把自己锁在门外。Key 不可用时这两个端点照旧转发，让用户能用密码正常登录。
+
+安全上刻意收紧的几处：
+
+| 约束 | 原因 |
+|------|------|
+| 只注入 `/api/v2/*`，且跳过 `/api/v2/auth/*` | 带 Bearer 访问非 API 路径会被 qBittorrent 直接 404；`auth/*` 本就禁止 Bearer 会话调用（登录/登出/轮换 Key 留给用户自己） |
+| `auth/login`、`auth/logout` 只在 Key 可用时由网关代答 | 免登录下这两个动作没有意义；转发只会让 qBittorrent 记账失败次数。Key 不可用时立即退回转发，不会把「配置坏了」伪装成「已登录」 |
+| 丢弃浏览器送来的 `Authorization` / `X-API-Key` | 防止前端覆盖网关凭据，也避免 Key 经由请求头外泄 |
+| Key 不进页面 / cookie / 响应头 | 网关只在服务端使用它；但 qBittorrent 自己会在 WebUI 设置的「Web API Key」里展示（`web_ui_api_key`），所以要把它当密码对待 |
+| 熔断 + 兜底 | Key 不可用时行为与旧版本完全一致，不会因为一次配置漂移把用户锁在登录页外 |
+| 默认不跳过本机认证 | `LocalHostAuth=true`：直连 `127.0.0.1:8080` 也要求凭据，同机其他进程无法白拿管理员；免登录只走网关这一条路 |
+
+需要知道的边界：网关只监听应用私有 Unix socket（权限 0660），经它进来的请求已经过 fnOS 会话校验；能读 `qBittorrent.conf` 或能连这个 socket 的本机进程，本来就有能力控制 qBittorrent，这一层不因本次改动而改变。
+
+### 🔑 WebUI 账号密码：两个入口都能改
+
+账号密码有两个地方可以改，**都生效，互不覆盖**：
+
+| 入口 | 位置 |
+|------|------|
+| 飞牛应用设置 | 应用中心 → qBittorrent → 设置 → 用户名 / 密码 |
+| qBittorrent 自己的 WebUI | VueTorrent → 设置 → WebUI → 验证 → 用户名 / 密码 |
+
+规则是「后写者赢」：
+
+- 应用设置里的**密码留空 = 保持不变**，填了才写；用户名回显当前值，改成什么就写什么。
+- 应用侧会把自己上次写进 `qBittorrent.conf` 的用户名 / 密码哈希记在
+  `/vol1/@appdata/qBittorrent-VueTorrent/.webui_cred_applied`（权限 600，只存哈希不存明文）。
+  保存应用设置时先和这个记录比较：相同说明你没在应用设置里改过，**conf 现值（可能刚在 WebUI 里改过）保持不动**；不同才写入并更新记录。
+- 因此「在 VueTorrent 里改密码无效、一保存设置又变回去」这个问题不存在了：那条路径只在应用设置里的值**真的变了**时才写。
+
+几个容易踩的点：
+
+- **重装/覆盖安装不再重置密码**：只有 `qBittorrent.conf` 里没有密码哈希时（全新安装）才生成随机强密码；已有密码一律保留。以前每次安装都重新生成随机密码，会让所有外部客户端（MoviePilot、PT 工具等）存的密码集体失效，它们持续用旧密码登录，攒满失败次数后还会把 `127.0.0.1` 封掉（默认 5 次 / 1 小时）。
+- **想改回和上次完全相同的密码**：哈希一致会被判定为「没变」，不会写。改成一个不同的密码再改回来即可；或删除 `.webui_cred_applied` 后保存一次设置（会按当前 conf 重新补种，仍然不覆盖），最直接的是在 WebUI 里改。
+- 记录文件缺失（老版本升级上来）时，首次保存设置只补种记录、不改动账号密码，并会打印一行提示——再保存一次即可写入。
+- 升级时记录文件随 `TRIM_PKGVAR` 保留；若确实丢失，`upgrade_callback` 会按当前配置补种。
 
 ### 🌐 WebUI / API 外部访问
 
@@ -326,7 +380,9 @@ http://<NAS_IP>:8080/api/v2/...     # WebUI API（如 auth/login、torrents/info
 > 🔒 **安全提醒**：改为 `*` 后 WebUI 会同时监听 IPv6，若 NAS 拥有公网 IPv6 地址，WebUI 将直接暴露到互联网。请务必使用强密码，并在路由器/防火墙限制来源，避免被全网扫描访问。
 
 - 网关代理（`qbittorrent-gateway`）从本机 `127.0.0.1:8080` 转发，改动监听地址不影响 fnOS 桌面 iframe 访问。
-- WebUI/API 仍受 qBittorrent 用户名+密码保护（SSO 模式下为随机内部凭证），需先通过 `auth/login` 获取 cookie 才能调用 API。
+- WebUI/API 仍受 qBittorrent 用户名+密码保护（SSO 模式下为随机内部凭证），需先通过 `auth/login` 获取 cookie 才能调用 API。默认 `LocalHostAuth=true`，**局域网直连（含同机进程）一律要给凭据**，只有经网关的桌面入口是免登录的。
+- ⚠️ **Web API Key 与密码等价**：它是一把无需用户名的全权凭据（`Authorization: Bearer <key>` 即可直接调 API），MCP 设置面板里会显示。因此监听 `0.0.0.0` 时，凡是拿到这个 Key 的人都能绕过 WebUI 登录；不要把面板截图/Key 外发。怀疑泄露时在 **设置 → WebUI → Web API Key** 里轮换，网关会随配置变化自动读到新值、无需重启；如果把 Key 删空，桌面入口会暂时退回登录页，下次启动应用会自动重新生成一个并恢复免登录。
+- 局域网直连 `:8080` 的请求不经过网关，**不会被注入 Key**，仍然按 WebUI 自己的鉴权规则执行。
 - 如需脚本/自动化调用，可参考 [qBittorrent WebUI API 文档](https://github.com/qbittorrent/qBittorrent/wiki/WebUI-API-(qBittorrent-5.0))，例如：
 
 ```bash
@@ -339,6 +395,47 @@ curl -s -b cookies.txt "http://<NAS_IP>:8080/api/v2/torrents/info"
 ```
 
 > ⚠️ **安全提醒**：监听所有接口意味着 WebUI 会暴露到局域网，务必使用强密码。若仅需本机/网关访问，可手动把 `qBittorrent.conf` 中 `[WebUI]` 段内的 `Address` 改回 `127.0.0.1` 后重启应用（qBittorrent 5.x 的写法；旧版本是 `[Preferences]` 段里的 `WebUI\Address`）。
+
+### 🧱 只放行局域网与 Docker 网段（推荐）
+
+`Address=0.0.0.0` 是为了让 MoviePilot、PT Depiler 这类工具能从局域网/容器里连上 `8080`。既然端口对外了，就用防火墙把来源收窄到「本机回环 + 你的局域网段 + Docker 网段」，其余一律丢弃。
+
+先确认实际网段，别照抄示例：
+
+```bash
+ip -4 addr show | grep -w inet                 # 局域网网段，如 192.168.1.0/24
+docker network inspect bridge -f '{{.IPAM.Config}}'   # 默认 bridge，通常 172.17.0.0/16
+docker network ls                              # 有自定义网络时，逐个 inspect 取网段
+```
+
+iptables 写法（`QBT_WEBUI` 专用链，顺序即优先级）：
+
+```bash
+# 1) 建链并清空旧规则
+sudo iptables -N QBT_WEBUI 2>/dev/null || sudo iptables -F QBT_WEBUI
+
+# 2) 白名单：本机回环、局域网、Docker 网段
+sudo iptables -A QBT_WEBUI -i lo -j RETURN
+sudo iptables -A QBT_WEBUI -s 192.168.1.0/24  -j RETURN
+sudo iptables -A QBT_WEBUI -s 172.17.0.0/16   -j RETURN   # 默认 bridge
+sudo iptables -A QBT_WEBUI -s 172.18.0.0/16   -j RETURN   # 自定义 bridge（按需增删）
+sudo iptables -A QBT_WEBUI -j DROP
+
+# 3) 挂到 INPUT 最前面，保证先于其它放行规则生效
+sudo iptables -C INPUT -p tcp --dport 8080 -j QBT_WEBUI 2>/dev/null \
+  || sudo iptables -I INPUT 1 -p tcp --dport 8080 -j QBT_WEBUI
+
+# 4) 持久化（fnOS 基于 Debian）
+sudo apt install -y iptables-persistent && sudo netfilter-persistent save
+```
+
+几个必须注意的点：
+
+- **规则要插在 INPUT 最前面**：fnOS 自带的放行规则若排在前面，你的 DROP 链永远不会被匹配。
+- **Docker 发布的端口不受 INPUT 约束**：qBittorrent 是本机进程直接监听 `8080`，上面的写法有效；若哪天改成容器 `-p 8080:8080`，过滤要写在 `DOCKER-USER` 链里，否则 INPUT 规则形同虚设。
+- **重启后复查一次**：部分系统组件会重刷 iptables，升级或重启后执行 `sudo iptables -S INPUT | head -3` 确认 `QBT_WEBUI` 还挂在第一位。
+- **验证**：从被允许的机器访问 `http://<NAS_IP>:8080/` 应正常弹出登录页；从不被允许的网段访问应直接超时/拒绝（而不是看到登录页）。
+- 路由器上**不要**把 `8080` 做端口映射；需要外网访问就走 fnOS 网关（`5666`）或 VPN。
 
 ---
 
@@ -370,6 +467,80 @@ AI 客户端 ──HTTP POST /mcp (JSON-RPC 2.0)──> MCP Server (:8081) ─�
   }
 }
 ```
+
+### 各客户端配置示例
+
+上面的 `mcpServers` JSON 适用于 Cursor / Windsurf / 部分 GUI 客户端。但各家客户端对**传输方式**的写法不一致，直接套用会连不上，按下面改：
+
+**Codex CLI**（`~/.codex/config.toml`）
+
+```toml
+[mcp_servers.qbittorrent]
+url = "http://<NAS_IP>:8081/mcp"
+bearer_token_env_var = "QBT_MCP_TOKEN"      # 先 export 这个环境变量
+# 不想用环境变量就换成静态头：
+# http_headers = { Authorization = "Bearer <你的API Key>" }
+```
+
+**OpenClaw**（`openclaw mcp set` 或配置文件）
+
+```json
+{
+  "qbittorrent": {
+    "transport": "streamable-http",
+    "url": "http://<NAS_IP>:8081/mcp",
+    "headers": { "Authorization": "Bearer <你的API Key>" }
+  }
+}
+```
+
+> ⚠️ `transport` 必须显式写成 `streamable-http`。省略时 OpenClaw 默认走 **legacy SSE**（`GET /mcp`），本服务不支持 SSE，会直接 405。
+
+**QwenPaw**（控制台 → 智能体 → MCP → 创建客户端，粘贴 JSON）
+
+```json
+{
+  "mcpServers": {
+    "qbittorrent": {
+      "transport": "streamable_http",
+      "url": "http://<NAS_IP>:8081/mcp",
+      "headers": { "Authorization": "Bearer <你的API Key>" }
+    }
+  }
+}
+```
+
+> QwenPaw 的传输名是下划线 `streamable_http`，不认 `type: "http"`。
+
+**Hermes**（`~/.hermes/config.yaml`）
+
+```yaml
+mcp_servers:
+  qbittorrent:
+    url: "http://<NAS_IP>:8081/mcp"
+    headers:
+      Authorization: "Bearer <你的API Key>"
+```
+
+验证：`hermes mcp test qbittorrent`（退出码 0 表示连通并列出工具）。
+
+**DeepSeek Harness（dsh）**：支持 streamable HTTP + 自定义请求头，在 `$DSH_HOME/cordis.patch.yml` 里按 `transport` + `url` + `Authorization` 头配置即可。
+
+### 协议兼容性说明
+
+服务端为**无状态**实现（Streamable HTTP），对接任何客户端前可对照：
+
+| 行为 | 说明 |
+|------|------|
+| `POST /mcp` | 唯一入口；地址写成 `/mcp/` 也接受 |
+| 鉴权 | `Authorization: Bearer <Key>` 或 `X-Api-Key: <Key>`，缺失/错误回 401 |
+| 会话 | **不签发 `Mcp-Session-Id`**，客户端回传该头也不会报错 |
+| SSE | 不支持 `GET /mcp` 订阅（405），响应一律 `application/json` |
+| `DELETE /mcp` | 405（无会话可终止）——部分客户端据此判断"不支持会话"，属正常 |
+| 请求体 | 支持 `Content-Length` 与 `chunked`（流式 body）两种发送方式 |
+| 协议版本 | 支持 `2025-03-26` / `2025-06-18`，客户端请求较老版本时回落到 `2025-03-26` |
+| 批量请求 | 支持 JSON-RPC batch（数组） |
+| 并发 | 同时最多 32 个请求，超限回 503 |
 
 ### 设置面板
 
@@ -519,6 +690,7 @@ fnos-qbittorrent/
 │   ├── api.go                     # 代理自有 /api 端点
 │   ├── mcp.go                     # MCP 子进程托管
 │   ├── password.go / probe.go     # password-hash / probe-port 子命令
+│   ├── apiauth.go                 # Web API Key 代认证：注入范围、探测、熔断、verify-api-key
 │   ├── trim.go / syslang.go       # fnOS 开放 API 客户端、系统语言
 │   ├── log.go                     # 日志
 │   ├── internal/qbtconf/          # qBittorrent.conf 的 API Key 解析（与 MCP 共用）
@@ -530,6 +702,7 @@ fnos-qbittorrent/
 │   ├── config_* / uninstall_*     # 配置读写、卸载清理
 │   ├── migrate_from_qbittorrent   # 旧包名（appname=qbittorrent）数据迁移，见「包名变更」一节（临时，到期退役）
 │   ├── profile_acl.sh             # 权限/锁自愈
+│   ├── webui_cred.sh              # WebUI 账号密码「后写者赢」判定（应用设置 ↔ WebUI 互不覆盖）
 │   └── upgrade_lock.sh            # 升级锁
 ├── config/
 │   ├── privilege                  # 权限配置

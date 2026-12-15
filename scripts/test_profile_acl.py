@@ -37,8 +37,25 @@ def run_helper(data_dir, funcs):
         shlex.quote(HELPER),
         "\n".join("%s %s" % (f, shlex.quote(data_dir)) for f in funcs),
     )
-    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True)
+    # 脚本输出是中文：Windows 上 text=True 会按本地代码页（GBK）解码，
+    # UTF-8 字节会被解成乱码，日志类断言全部误判失败。显式按 UTF-8 解码。
+    r = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
     return r.stdout, r.returncode, r.stderr
+
+
+def bash_has_ps():
+    """当前 bash 里有没有 ps：qbt_clean_profile_lock 靠 `ps -p` 判断锁是否仍被持有。
+
+    没有 ps 的环境（部分精简的 MSYS/容器）里脚本会把所有锁都当残留清掉，
+    「存活锁被保留」这类断言在那种环境下不可能成立，直接跳过而不是报失败。
+    """
+    try:
+        r = subprocess.run(["bash", "-c", "command -v ps >/dev/null 2>&1"],
+                           capture_output=True, text=True)
+        return r.returncode == 0
+    except OSError:
+        return False
 
 
 def acl_of_dir(path):
@@ -115,6 +132,10 @@ def test_clean_lock():
         out, rc, err = run_helper(data, ["qbt_clean_profile_lock"])
         check("死 PID 锁被清理", not os.path.exists(lock), out + err)
         check("清理有日志", "已清理残留实例锁" in out, out)
+
+        if not bash_has_ps():
+            print("  [SKIP] 本机 bash 没有 ps，无法验证「存活锁被保留」（脚本会把锁当残留清掉）")
+            return
 
         # 用当前 python 进程的 PID 冒充存活持有者
         os.makedirs(cfg_dir, exist_ok=True)

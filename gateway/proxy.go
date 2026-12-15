@@ -55,6 +55,9 @@ var upstreamTransport = &http.Transport{
 // host 由 req.Host 单独承载；connection/transfer-encoding 是 hop-by-hop；
 // accept-encoding 我们自己声明；origin/referer 要改写成后端地址；
 // date/server 会被本进程重新生成，透传过去会出现两个同名头。
+//
+// authorization / x-api-key 必须丢弃：网关替浏览器认证时用的是自己的 Web API
+// Key（见 apiauth.go），浏览器送来的凭据既不该透传，也不能让它覆盖注入值。
 var skipRequestHeaders = map[string]bool{
 	"host":              true,
 	"connection":        true,
@@ -64,6 +67,8 @@ var skipRequestHeaders = map[string]bool{
 	"referer":           true,
 	"date":              true,
 	"server":            true,
+	"authorization":     true,
+	"x-api-key":         true,
 }
 
 // ---------------------------------------------------------------------------
@@ -133,6 +138,33 @@ func (gw *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 
+	// 5.4) 免登录模式下替用户接管 qBittorrent 的登录/注销。
+	//
+	// 网关已经用 Web API Key 完成鉴权，浏览器的「登录状态」在这个模式下没有
+	// 意义。但 VueTorrent 点「注销」后会弹登录框，点右上角 ×关闭也会发一次
+	// POST auth/login；一旦转发，qBittorrent 会按失败登录计一次（默认 5 次
+	// 就封 IP，连回环地址一起封），用户点几下就把自己锁在门外。
+	// 所以只要 Key 可用，这两个端点就地处理，绝不转给 qBittorrent。
+	if r.Method == http.MethodPost {
+		// 必须只按路径判定：VueTorrent 把 username/password 放在 query 里，
+		// 直接用 path 比对会因 "?username=..." 后缀失配，拦截形同不存在。
+		if p := pathOnly(path); p == qbtLoginPath || p == qbtLogoutPath {
+			if gw.usableWebAPIKey() != "" {
+				if p == qbtLoginPath {
+					logf("免登录模式下接管 POST %s：不转发，避免被记为一次失败登录", p)
+					writeTokenLoginOK(w)
+				} else {
+					logf("免登录模式下接管 POST %s：只清前端状态，不转发", p)
+					writeTokenLogoutNoop(w)
+				}
+				return false
+			}
+			// 走到这里说明 Key 不可用（缺失/被拒/熔断中）。此时必须先让用户能用密码
+			// 登进来，转发是正确的；但 p 这条会明确告诉排障者「失败计数不是网关代答失败」。
+			logf("Web API Key 当前不可用，%s 仍转给 qBittorrent（本次登录若失败会计入封禁次数）", p)
+		}
+	}
+
 	// 6) 分类：长缓存资源、HEAD、可缓存静态资源、首页。
 	longCache := isHashedAsset(path)
 	isHead := r.Method == http.MethodHead
@@ -181,6 +213,13 @@ func (gw *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) bool {
 			}
 			return false
 		}
+	}
+
+	// 8.5) 设置页保存的兼容处理：VueTorrent 提交整份 preferences，里面带着
+	//      5.3 已改名的旧键与这个版本不认识的键。转发前统一收拾（键名互补 +
+	//      剔除未知键 + 同步配置文件），不改用户提交的值。
+	if r.Method == http.MethodPost && pathOnly(path) == "/api/v2/app/setPreferences" {
+		gw.patchSetPreferences(r)
 	}
 
 	// 9) 请求体：超限直接 413，块编码整读后转发，其余按已知长度透传。
@@ -233,7 +272,9 @@ func (gw *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) bool {
 	}
 
 	// 10) 构造上游请求。build 要能被调用两次（失败重试），所以每次新建 body。
-	hdr := gw.forwardHeaders(r)
+	//     apiKey 为空表示这次不注入（静态文件、auth/*、或 Key 探测失败退回原行为）。
+	apiKey := gw.browserAuthKey(path)
+	hdr := gw.forwardHeaders(r, apiKey)
 	build := func() *http.Request {
 		var body io.ReadCloser
 		switch {
@@ -268,6 +309,14 @@ func (gw *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) bool {
 	// 任何分支都必须关闭：没读完的 body 关闭时 Go 会顺手丢弃这条连接，
 	// 不会把脏连接放回池里（与 Python 的 body_done 判断等价）。
 	defer resp.Body.Close()
+
+	// 11.5) 注入的 Key 被上游否掉：立刻进入静默期并退回原行为。
+	// 单纯记日志不够——配置文件里躺着一个 qBittorrent 不认的 Key（例如旧版本
+	// 生成的、格式不是 qbt_ 前缀的）时，不熔断会让每个 API 请求都 403，
+	// 比注入前更糟。
+	if apiKey != "" && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+		gw.rejectAPIKey(apiKey)
+	}
 
 	// 12) 判定响应类型。
 	isHTML := false
@@ -333,6 +382,33 @@ func (gw *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) bool {
 		w.WriteHeader(resp.StatusCode)
 		if !isHead {
 			_, _ = w.Write(data)
+		}
+		return false
+	}
+
+	// 14.5) GET /api/v2/app/preferences：补齐前端在用的旧键名。
+	// qBittorrent 5.3 把 export_dir / export_dir_fin 改名成
+	// torrent_files_backup_dir(_fin)，不再返回旧键；VueTorrent 的
+	// 「将 .torrent 文件复制到」因此永远是空框，看着就是「选完又变空」。
+	if r.Method == http.MethodGet && pathOnly(path) == "/api/v2/app/preferences" && resp.StatusCode == http.StatusOK {
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			logf("read upstream preferences failed: %v", err)
+			http.Error(w, "Bad Gateway", http.StatusBadGateway)
+			return false
+		}
+		plain := data
+		if contentEncoding != "" {
+			if raw, ok := decompressBody(data, contentEncoding); ok {
+				plain = raw
+				h.Del("Content-Encoding")
+			}
+		}
+		out := aliasPreferences(plain)
+		h.Set("Content-Length", strconv.Itoa(len(out)))
+		w.WriteHeader(resp.StatusCode)
+		if !isHead {
+			_, _ = w.Write(out)
 		}
 		return false
 	}
@@ -454,7 +530,11 @@ func stripAppPrefix(target string) string {
 }
 
 // forwardHeaders 复刻 Python 的请求头规则（L2365-2386）。
-func (gw *Gateway) forwardHeaders(r *http.Request) http.Header {
+//
+// apiKey 非空时额外注入 Authorization: Bearer <Key>，让 qBittorrent 把这次
+// 转发当成已认证的 API 会话（调用方见 apiauth.go 的 browserAuthKey：只对
+// /api/v2/* 注入，静态文件和 auth/* 一律不注入）。
+func (gw *Gateway) forwardHeaders(r *http.Request, apiKey string) http.Header {
 	h := make(http.Header, len(r.Header)+6)
 	for k, vs := range r.Header {
 		if skipRequestHeaders[strings.ToLower(k)] {
@@ -480,6 +560,10 @@ func (gw *Gateway) forwardHeaders(r *http.Request) http.Header {
 	// Cookie 透传（qBittorrent 可能关掉了 LocalHostAuth）。
 	if ck := r.Header.Get("Cookie"); ck != "" {
 		h.Set("Cookie", ck)
+	}
+	// 网关自己的凭据放在最后设置，确保不会残留浏览器送来的 Authorization。
+	if apiKey != "" {
+		h.Set("Authorization", "Bearer "+apiKey)
 	}
 	return h
 }

@@ -16,6 +16,7 @@ import (
 	"os"
 	"path"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -82,6 +83,47 @@ type Gateway struct {
 	sysLangMu   sync.Mutex
 	sysLangDone bool
 	sysLangRaw  string
+
+	// 直连 qBittorrent WebUI API 的鉴权状态。LocalHostAuth=false 时裸请求
+	// 就能通；一旦用户（或旧配置）把本地免认证关掉、或开着 CSRF 校验，
+	// 裸请求会被 403 掉——那正是「网关写不进去、路径看起来被重置」的来源。
+	// 这里缓存一次协商结果（Web API Key / 登录 Cookie），后续请求直接复用。
+	//
+	// 用 atomic.Value 存不可变快照：doQbtAPI 一次读出 mode+token 的完整组合，
+	// 不会出现「读到 mode=bearer、再去取 token 时已被协商逻辑清空」的错位。
+	qbtAuth atomic.Value // 存 qbtAuthState（值，非指针）
+	// 协商合流：401 并发到来时只让一个请求去协商，其余等它结果。
+	qbtNegotiateMu sync.Mutex
+	qbtNegotiateIn bool
+
+	// Web API Key 缓存（按 qBittorrent.conf 的 mtime）。转发路径每个 /api/v2
+	// 请求都要问一次 Key，不能每次都读盘；mtime 一变（面板里轮换、手工改）
+	// 立刻重读，见 config.go 的 webAPIKey。
+	apiKeyMu  sync.Mutex
+	apiKeyVal string
+	apiKeyAt  time.Time
+
+	// 「网关替浏览器完成鉴权」的探测状态，见 apiauth.go。
+	keyAuth keyAuthState
+
+	// 当前 qBittorrent 真正认识的 preferences 键集合（30 秒缓存）。
+	// 前端（VueTorrent）总是把整份 preferences 发回来，里面难免带着这个版本
+	// 已经不认识的键；qBittorrent 对未知键的处理并不保证「只忽略它」，
+	// 严重时会整份丢弃，表现为「点保存什么都没变」。有了这份集合就能先剔掉。
+	prefKeysMu sync.Mutex
+	prefKeys   map[string]bool
+	prefKeysAt time.Time
+	// 刷新合流：缓存过期时只让一个请求去拉，其余等它写回（close 通知）。
+	prefKeysRefreshing bool
+	prefKeysDone       chan struct{}
+}
+
+// qbtAuthState 记录与 qBittorrent 协商出来的鉴权方式。
+// mode 为空表示还没协商出可用方式（仍按裸请求处理）。
+type qbtAuthState struct {
+	mode   string // "bearer" | "cookie" | ""
+	token  string // bearer 模式下的 Web API Key
+	cookie string // cookie 模式下的 Cookie 头
 }
 
 // g 是进程内唯一实例，供各文件的 handler 使用。
