@@ -657,6 +657,15 @@ console.log('\n[4] 空页面与脱网关页面');
   await tick();
   check('空页面正常加载', !!empty.window.__qbPick && empty.window.__qbPick.version === empty.window.__qbPickLoaded);
 
+  // 独立标签页没有 fnOS 桌面宿主桥，不应伪装成能打开选择器。
+  const standalone = makeDom(
+    '<!doctype html><html><body><input id="standalone" class="pathDirectory"></body></html>',
+    { standalone: true }
+  );
+  await tick();
+  check('独立标签页不展示不可用的目录选择按钮',
+    !buttonOf(standalone.window.document.querySelector('#standalone')));
+
   const offGateway = makeDom('<!doctype html><html><body><input id="x" class="pathDirectory"></body></html>',
     { url: 'http://nas.local:8080/' });
   await tick();
