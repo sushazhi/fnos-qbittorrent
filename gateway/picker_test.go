@@ -248,7 +248,7 @@ func TestPickCallbackRoute(t *testing.T) {
 		t.Errorf("Content-Length = %q, want %d", cl, len(pickCallbackHTML))
 	}
 	body := w.Body.String()
-	for _, want := range []string{"window.opener", "postMessage", "qb:pick", "qbPickLastResult"} {
+	for _, want := range []string{"window.opener", "postMessage", "qb:pick", "qbPickResult:", "qbPickAck:"} {
 		if !strings.Contains(body, want) {
 			t.Errorf("callback page missing %q", want)
 		}
