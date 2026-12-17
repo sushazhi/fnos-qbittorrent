@@ -25,4 +25,4 @@ desktop_uidir = ui
 desktop_applaunchname = qBittorrent-VueTorrent.App
 
 # 更新日志
-changelog = v5.3.1-4<br>1. 修复账号密码改动不生效（互相覆盖、重装重置）<br>2. 修复「保存成功却没生效」与设置项回退<br>3. MCP 支持流式与批量请求
+changelog = v5.3.1-5<br>1. 修复移动端目录选择结果无法返回与回填
