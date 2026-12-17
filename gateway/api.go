@@ -429,7 +429,7 @@ func (gw *Gateway) handleSetSavePath(w http.ResponseWriter, r *http.Request) {
 	// 回读确认：只看 200 不够，qBittorrent 收下却没用上的情况真实存在；
 	// 同时落盘是异步的，立刻回读常常还是旧值，所以带重试。
 	if applied {
-		if conclusive, ok, got := gw.verifyPrefPath([]string{"save_path"}, newPath); conclusive && !ok {
+		if conclusive, ok, got := gw.verifyPrefPath("save_path", newPath); conclusive && !ok {
 			logf("setPreferences 返回 200，但回读 save_path 仍是 %q（期望 %q）", got, newPath)
 			applied = false
 		}
@@ -505,9 +505,6 @@ func (gw *Gateway) handleSetPrefPath(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// 同一个设置在 5.3 前后有两个名字：两个都写，谁不认识谁忽略。
-	names := prefKeyVariants(key)
-
 	// 顺便写进 qBittorrent.conf：qBittorrent 停着的时候这就是唯一持久化手段
 	// （比如用户没开应用、或者刚重装完还没启动）。
 	if _, err := gw.updateConfigText(func(cfg string) string {
@@ -515,15 +512,13 @@ func (gw *Gateway) handleSetPrefPath(w http.ResponseWriter, r *http.Request) {
 			return ""
 		}
 		wrote := false
-		for _, name := range names {
-			if confKey := prefConfKeys[name]; confKey != "" {
-				cfg = setConfValue(cfg, confKey, newPath)
-				wrote = true
-			}
-			if flag := prefKeyEnableFlags[name]; flag != "" {
-				if confKey := prefConfKeys[flag]; confKey != "" {
-					cfg = setConfValue(cfg, confKey, "true")
-				}
+		if confKey := prefConfKeys[key]; confKey != "" {
+			cfg = setConfValue(cfg, confKey, newPath)
+			wrote = true
+		}
+		if flag := prefKeyEnableFlags[key]; flag != "" {
+			if confKey := prefConfKeys[flag]; confKey != "" {
+				cfg = setConfValue(cfg, confKey, "true")
 			}
 		}
 		if !wrote {
@@ -533,18 +528,14 @@ func (gw *Gateway) handleSetPrefPath(w http.ResponseWriter, r *http.Request) {
 	}); err != nil {
 		logf("写 qBittorrent.conf 失败 (%s): %v", key, err)
 	} else {
-		logf("已把 %s=%s 写入 qBittorrent.conf（%s）", names[len(names)-1], newPath, key)
+		logf("已把 %s=%s 写入 qBittorrent.conf（%s）", key, newPath, key)
 	}
 
-	prefs := map[string]any{}
-	for _, name := range names {
-		prefs[name] = newPath
-		if flag := prefKeyEnableFlags[name]; flag != "" {
-			prefs[flag] = true
-		}
+	prefs := map[string]any{key: newPath}
+	if flag := prefKeyEnableFlags[key]; flag != "" {
+		prefs[flag] = true
 	}
-	// 只发这个 qBittorrent 认识的键：旧名字在 5.3 里会被静默忽略，
-	// 没必要让它跟着一起进去。
+	// 只发这个 qBittorrent 认识的键：不认识的键会被静默忽略，没必要带进去。
 	gw.dropUnknownPrefs(prefs)
 	raw, err := jsonMarshalNoEscape(prefs)
 	if err != nil {
@@ -557,17 +548,17 @@ func (gw *Gateway) handleSetPrefPath(w http.ResponseWriter, r *http.Request) {
 	// 写完回读确认：只看状态码不够——qBittorrent 对不认识的偏好键是
 	// 「静默忽略并回 200」，正是这一点让 .torrent 目录看起来保存成功却永远是空。
 	// 回读就是识别这种情况的手段；拿不到 preferences 时不当作失败。
-	reportedKey := names[len(names)-1]
+	reportedKey := key
 	matched, actual := true, ""
 	if applied {
-		conclusive, ok, got := gw.verifyPrefPath(names, newPath)
+		conclusive, ok, got := gw.verifyPrefPath(key, newPath)
 		if conclusive {
 			matched, actual = ok, got
 			if !ok {
-				logf("setPreferences 返回 200，但回读 %v 仍是 %q（期望 %q）", names, got, newPath)
+				logf("setPreferences 返回 200，但回读 %s 仍是 %q（期望 %q）", key, got, newPath)
 			}
 		} else {
-			logf("回读 %v 没拿到结论（GET preferences 失败），按成功处理", names)
+			logf("回读 %s 没拿到结论（GET preferences 失败），按成功处理", key)
 		}
 	}
 	if !applied || !matched {
@@ -599,35 +590,11 @@ var prefConfKeys = map[string]string{
 	"torrent_files_finished_backup_dir_enabled": `Session\FinishedTorrentBackupDirectoryEnabled`,
 }
 
-// ---------------------------------------------------------------------------
-// 偏好键改名兼容层（.torrent 备份目录）
-// ---------------------------------------------------------------------------
-// qBittorrent 5.3 把这组偏好改名了：
-//
-//	export_dir     → torrent_files_backup_dir          （另加 *_enabled 开关）
-//	export_dir_fin → torrent_files_finished_backup_dir （另加 *_enabled 开关）
-//
-// 旧键在新版本里既不出现于 GET preferences，POST 也不报错——qBittorrent 对未知
-// 键一律静默忽略并回 200。于是前端（VueTorrent 2.38 仍用旧键）的表现就是：
-// 填进去、保存、重开窗口又变空，而任何一层都拿不到错误。
-// 解决方式：写入时新老键名一起发（不认识的那个会被忽略），读取时缺哪个补哪个。
-// 另外这一版把「目录」和「启用」拆成了两个字段（路径 + *_enabled），而路径在
-// 没配过时返回默认值 "backup" 而不是空串——读侧必须按开关还原成「关 = 空串」，
-// 否则取消勾选永远保存不下来（详见 aliasPreferences）。
-
-var prefKeyAliases = map[string]string{
-	"export_dir":     "torrent_files_backup_dir",
-	"export_dir_fin": "torrent_files_finished_backup_dir",
-}
-
-// 反向：新键 → 旧键，供只认旧键的前端 / 新版前端混用时查名字。
-var prefKeyAliasesReverse = map[string]string{
-	"torrent_files_backup_dir":          "export_dir",
-	"torrent_files_finished_backup_dir": "export_dir_fin",
-}
-
 // 「目录有值」与「功能启用」在这组设置里是两个开关，只写目录不开开关，
-// qBittorrent 依然不会导出 .torrent。
+// qBittorrent 依然不会导出。qBittorrent 5.3 的 .torrent 备份偏好改名为
+// torrent_files_backup_dir / torrent_files_finished_backup_dir，并拆成
+// 「目录 + *_enabled 开关」；VueTorrent 2.39 原生就认这套新键
+// （WebAPI >= 2.16 时渲染新界面），网关不再需要为旧前端补旧键或做翻译。
 var prefKeyEnableFlags = map[string]string{
 	"torrent_files_backup_dir":          "torrent_files_backup_enabled",
 	"torrent_files_finished_backup_dir": "torrent_files_finished_backup_dir_enabled",
@@ -645,36 +612,18 @@ var prefEnableFlagOwners = func() map[string]string {
 	return m
 }()
 
-// prefKeyVariants 返回同一个设置在不同版本下的全部键名（新旧顺序固定：
-// 前端习惯的旧名字在前，5.3 的新名字在后）。写请求全部带上，读回读任意一个。
-func prefKeyVariants(key string) []string {
-	if newKey, ok := prefKeyAliases[key]; ok {
-		return []string{key, newKey}
-	}
-	if oldKey, ok := prefKeyAliasesReverse[key]; ok {
-		return []string{oldKey, key}
-	}
-	return []string{key}
-}
-
 // ---------------------------------------------------------------------------
 // .../v2/app/setPreferences 的兼容处理
 // ---------------------------------------------------------------------------
-// VueTorrent 保存时提交的是整份 preferences，其中三类需要网关收拾：
-// 老键名（5.3 已改名，发了也不生效）、本版本不认识的键（可能拖累整份保存），
-// 以及 GET 里根本看不到的只写键（见 prefWriteOnlyKeys——剔掉就等于吞掉修改）。
-// 都只做键名/键集合层面的确定性转换，不猜用户想保留哪个值——早先按「旧值 →
-// 新值」改写路径的做法会误伤主动清空（取消勾选后保存又被改回目录），已移除。
-// 旧键在场时由它决定新键与启用开关（空串 = 关），这是前端唯一能表达「取消勾选」
-// 的方式，见 patchSetPreferences 里的 (1)。
+// VueTorrent 保存时提交的是整份 preferences，其中两类需要网关收拾：
+// 本版本不认识的键（可能拖累整份保存）、以及 GET 里根本看不到的只写键
+// （见 prefWriteOnlyKeys——剔掉就等于吞掉修改）。只做键集合层面的确定性
+// 转换，不猜用户想保留哪个值：用户提交的值一律按原样转发。
 
 // prefPathKeys 是允许经选择器落盘的路径类偏好白名单。
 var prefPathKeys = map[string]bool{
 	"save_path":      true,
 	"temp_path":      true,
-	"export_dir":     true,
-	"export_dir_fin": true,
-	// 5.3 的新键名，将来前端换成新名字也能直接落盘
 	"torrent_files_backup_dir":          true,
 	"torrent_files_finished_backup_dir": true,
 }
@@ -773,22 +722,14 @@ func (gw *Gateway) syncConfForPrefs(prefs map[string]any) {
 			return ""
 		}
 		touched := false
-		for _, newKey := range prefKeyAliases {
-			for _, name := range prefKeyVariants(newKey) {
-				if v, ok := prefs[name].(string); ok {
-					if confKey := prefConfKeys[name]; confKey != "" {
-						cfg = setConfValue(cfg, confKey, v)
-						touched = true
-					}
-				}
-				if flag := prefKeyEnableFlags[name]; flag != "" {
-					if b, ok := prefs[flag].(bool); ok {
-						if confKey := prefConfKeys[flag]; confKey != "" {
-							cfg = setConfValue(cfg, confKey, strconv.FormatBool(b))
-							touched = true
-						}
-					}
-				}
+		for name, confKey := range prefConfKeys {
+			switch v := prefs[name].(type) {
+			case string:
+				cfg = setConfValue(cfg, confKey, v)
+				touched = true
+			case bool:
+				cfg = setConfValue(cfg, confKey, strconv.FormatBool(v))
+				touched = true
 			}
 		}
 		if !touched {
@@ -802,14 +743,12 @@ func (gw *Gateway) syncConfForPrefs(prefs map[string]any) {
 
 // patchSetPreferences 在转发 /api/v2/app/setPreferences 之前做三件事：
 //
-//  1. 键名兼容：新老键名互相补齐（export_dir ⇄ torrent_files_backup_dir），
-//     旧版本忽略新键、5.3 忽略旧键，两边都发才不会有一侧静默丢值；
-//     新键旁的启用开关跟着目录是否为空计算；
-//  2. 剔除本版本不认识的键（见 dropUnknownPrefs）。
+//  1. 剔除本版本不认识的键（见 dropUnknownPrefs），别让整份保存被拖累；
+//  2. 空白的 web_ui_password 不转发（qBittorrent 会 400 整份保存）；
 //  3. 把这次保存的路径类值同步进 qBittorrent.conf（见 syncConfForPrefs）。
 //
-// 用户提交的值一律按原样转发：这里不猜「这个空值是不是旧快照」，否则主动
-// 取消勾选（提交空目录）会被当成快照而改回目录，关闭操作永远不生效。
+// 用户提交的值一律按原样转发：不猜「这个空值是不是旧快照」，也不做旧键翻译
+// （VueTorrent 2.39 已原生按 WebAPI 版本使用 5.3 的新键 torrent_files_*）。
 func (gw *Gateway) patchSetPreferences(r *http.Request) {
 	resetBody := func(b []byte) {
 		r.Body = io.NopCloser(bytes.NewReader(b))
@@ -846,32 +785,11 @@ func (gw *Gateway) patchSetPreferences(r *http.Request) {
 	}
 	changed := false
 
-	// (1) 键名互补：前端只会发旧键，5.3 只认新键，而且把「目录」和「启用」
-	// 拆成了路径 + *_enabled 两个字段。旧键（VueTorrent 的勾选框 + 输入框）
-	// 本身就是一次完整表达：空串 = 关掉，非空 = 按这个目录开着。所以旧键在场
-	// 时以它为准，不看新键与开关的旧快照——否则「重新勾选」会被快照里的
-	// enabled=false 压回去。
-	for oldKey, newKey := range prefKeyAliases {
-		oldVal, hasOld := prefs[oldKey].(string)
-		newVal, hasNew := prefs[newKey].(string)
-		if hasOld {
-			prefs[newKey] = oldVal
-			changed = true
-			if flag := prefKeyEnableFlags[newKey]; flag != "" {
-				prefs[flag] = strings.TrimSpace(oldVal) != ""
-			}
-			continue
-		}
-		if hasNew {
-			prefs[oldKey] = newVal
-			changed = true
-		}
-	}
-	// (1.5) 剔掉这个 qBittorrent 不认识的键：别让整份保存被它们拖累。
+	// 剔掉这个 qBittorrent 不认识的键：别让整份保存被它们拖累。
 	if gw.dropUnknownPrefs(prefs) {
 		changed = true
 	}
-	// (1.6) WebUI 密码空白时别转发：qBittorrent 对 web_ui_password 有「至少 6 位」
+	// WebUI 密码空白时别转发：qBittorrent 对 web_ui_password 有「至少 6 位」
 	// 的硬校验，空串会让整份保存 400，连用户名、路径一起白填。VueTorrent 清空
 	// 输入框时通常置 undefined（键直接消失），但别指望所有版本都这样。
 	if v, ok := prefs["web_ui_password"].(string); ok && strings.TrimSpace(v) == "" {
@@ -879,70 +797,20 @@ func (gw *Gateway) patchSetPreferences(r *http.Request) {
 		changed = true
 	}
 
+	// 配置同步：网关为了兜底往 qBittorrent.conf 写过这些路径键，用户在这里
+	// 清空/改掉后不跟着改，重启应用时 qBittorrent 又会按旧 conf 把目录捡回来。
+	// 这一步与 body 是否改写无关——2.39 直接发合法的新键，payload 原样放行。
+	gw.syncConfForPrefs(prefs)
+
 	if !changed {
 		return
 	}
-	// (2) 配置同步：网关为了兜底往 qBittorrent.conf 写过这些路径键，用户在这里
-	// 清空/改掉后不跟着改，重启应用时 qBittorrent 又会按旧 conf 把目录捡回来。
-	gw.syncConfForPrefs(prefs)
 	patched, merr := jsonMarshalNoEscape(prefs)
 	if merr != nil {
 		return
 	}
 	form.Set("json", string(patched))
 	resetBody([]byte(form.Encode()))
-}
-
-// aliasPreferences 给 GET /api/v2/app/preferences 的响应补上前端在用的旧键名。
-//
-// 5.3 改名后不再返回 export_dir / export_dir_fin，VueTorrent 的
-// 「将 .torrent 文件复制到」就永远是空框——用户看到的正是「刚选完又变空」。
-//
-// 补的时候不能直接照抄新键：5.3 把它拆成「路径 + *_enabled 开关」，而且
-// torrentBackupDirectory() 在没配过目录时返回默认值 "backup"、不是空串。
-// 前端勾选框是按 export_dir 是否非空推导的，照抄的结果就是「取消勾选 →
-// 保存 → 重开设置页又勾上了」（清空后接口仍回 "backup"）。所以关闭状态下
-// 必须回空串，由开关决定勾选状态；开启时才回目录。
-func aliasPreferences(data []byte) []byte {
-	var prefs map[string]any
-	if err := json.Unmarshal(data, &prefs); err != nil {
-		return data
-	}
-	changed := false
-	for oldKey, newKey := range prefKeyAliases {
-		if _, has := prefs[oldKey]; has {
-			continue
-		}
-		v, has := prefs[newKey]
-		if !has {
-			continue
-		}
-		prefs[oldKey] = oldPrefDirValue(prefs, newKey, v)
-		changed = true
-	}
-	if !changed {
-		return data
-	}
-	out, err := jsonMarshalNoEscape(prefs)
-	if err != nil {
-		return data
-	}
-	return out
-}
-
-// oldPrefDirValue 把 5.3 的「目录 + 开关」还原成旧键（export_dir 一族）的语义：
-// 开关关着就是空串，开着才回目录（无论是绝对路径还是默认的 "backup"）。
-// 拿不到开关字段的版本（老版 5.3 之前的 API）按「目录非空即启用」处理。
-func oldPrefDirValue(prefs map[string]any, newKey string, dir any) any {
-	flag := prefKeyEnableFlags[newKey]
-	if flag == "" {
-		return dir
-	}
-	on, has := prefs[flag].(bool)
-	if !has || on {
-		return dir
-	}
-	return ""
 }
 
 // ---------------------------------------------------------------------------
@@ -1426,11 +1294,10 @@ func (gw *Gateway) fetchQbtPreferences() (map[string]any, bool) {
 
 // verifyPrefPath 回读 preferences 确认某个路径是否真的落进 qBittorrent。
 //
-// keys 是同一个设置在不同版本下的名字（见 prefKeyVariants），任一命中即算生效。
-// 那次「HTTP 200 但回读不一致」并不是落盘慢，而是 5.3 改名后旧键被静默丢弃；
-// 回读本身保留——它就是暴露那个问题的手段。这里只留一次短重试兜极端时序，
+// 回读保留——它就是暴露「HTTP 200 但值没落盘」（比如不认识的偏好键被静默
+// 忽略）的手段。这里只留一次短重试兜极端时序，
 // 全程读不到 preferences 时返回 conclusive=false，由调用方按成功处理。
-func (gw *Gateway) verifyPrefPath(keys []string, want string) (conclusive, matched bool, actual string) {
+func (gw *Gateway) verifyPrefPath(key, want string) (conclusive, matched bool, actual string) {
 	loaded := false
 	for i := 0; i < 2; i++ {
 		if i > 0 {
@@ -1441,22 +1308,10 @@ func (gw *Gateway) verifyPrefPath(keys []string, want string) (conclusive, match
 			continue
 		}
 		loaded = true
-		// 有值就记下来当报错依据，优先取靠后的名字（新版本键名更说明问题）
-		for j := len(keys) - 1; j >= 0; j-- {
-			if v := prefValueText(live[keys[j]]); v != "" {
-				actual = v
-				break
-			}
+		actual = prefValueText(live[key])
+		if prefValueMatches(live[key], want) {
+			return true, true, want
 		}
-		for _, k := range keys {
-			if prefValueMatches(live[k], want) {
-				return true, true, want
-			}
-		}
-	}
-	if actual == "" {
-		// 全都读不到：当作空值回给调用方（前端据此提示「回读仍是空」）
-		actual = ""
 	}
 	return loaded, false, actual
 }

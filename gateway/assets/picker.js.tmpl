@@ -30,7 +30,7 @@
 
   // 启动标记：脚本未执行（没注入 / 被 CSP 拦截 / 旧构建）时连这个都没有。
   // 排查时先看 window.__qbPickLoaded，再看 window.__qbPickError。
-  var PICKER_VERSION = "1.4.0";
+  var PICKER_VERSION = "1.4.3";
   window.__qbPickLoaded = PICKER_VERSION;
 
   if (window.__qbPick) {
@@ -124,13 +124,23 @@
       var st = document.createElement("style");
       st.id = "__qbPickStyle";
       st.textContent =
+        // 样式对齐 fnOS（Semi Design）输入框后缀图标：无边框、无底色，只留一个线性
+        // 文件夹图标；默认用次要文字色（opacity 降低以适配明暗主题），悬停时变回
+        // 原色并浮出一层浅灰底（对应 fnOS 的 --semi-color-fill-0 观感）。
         ".qb-pick-btn{display:inline-flex;align-items:center;justify-content:center;" +
-          "width:22px;height:22px;padding:0;margin:0;flex:0 0 auto;cursor:pointer;" +
-          "border:1px solid currentColor;border-radius:6px;background:transparent;" +
-          "color:inherit;opacity:.45;line-height:1;transition:opacity .15s,background .15s;}" +
-        ".qb-pick-btn:hover{opacity:.9;background:rgba(127,127,127,.16);}" +
-        ".qb-pick-btn:disabled{opacity:.2;cursor:default;}" +
-        ".qb-pick-btn svg{width:14px;height:14px;display:block;pointer-events:none;}" +
+          "width:24px;height:24px;padding:0;margin:0;flex:0 0 auto;cursor:pointer;" +
+          "border:none;border-radius:6px;background:transparent;" +
+          "color:inherit;opacity:.62;line-height:1;transition:opacity .15s,background .15s;}" +
+        ".qb-pick-btn:hover{opacity:1;background:rgba(127,127,127,.14);}" +
+        ".qb-pick-btn:active{opacity:1;background:rgba(127,127,127,.24);}" +
+        ".qb-pick-btn:focus-visible{outline:2px solid currentColor;outline-offset:-2px;}" +
+        ".qb-pick-btn:disabled{opacity:.25;cursor:default;background:transparent;}" +
+        ".qb-pick-btn svg{width:17px;height:17px;display:block;pointer-events:none;}" +
+        // VueTorrent 2.39 起 ServerPathField 自带一个文件夹按钮（打开它自己的目录浏览器）。
+        // 已挂 fnOS 选择器的字段里把它藏掉：两个文件夹图标并排没意义，而且上游那条
+        // 路径不走 fnOS 的目录授权。JS 侧还有一层隐藏兜底（suppressUpstreamExplorer），
+        // 这里的 :has 只是让重渲染后的那一瞬间也不闪出来；不支持 :has 的旧内核直接忽略。
+        "[data-qb-pick=vue] .v-field__append-inner>.v-btn:has(.mdi-folder){display:none!important;}" +
         ".qb-pick-toast{position:fixed;top:16px;right:16px;z-index:2147483647;display:flex;" +
           "align-items:center;gap:10px;max-width:380px;padding:12px 16px;border-radius:10px;" +
           "background:rgba(28,30,36,.96);color:#fff;font-size:13px;line-height:1.5;" +
@@ -1093,8 +1103,8 @@
    * ==================================================================== */
 
   var FOLDER_SVG = '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" ' +
-    'stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
-    '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></svg>';
+    'stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round">' +
+    '<path d="m6 14 1.45-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.55 6a2 2 0 0 1-1.94 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.93a2 2 0 0 1 1.66.9l.82 1.2a2 2 0 0 0 1.66.9H18a2 2 0 0 1 2 2v2"/></svg>';
 
   var MIME_TITLE = {
     dir: "选择目录（fnOS 文件选择器）",
@@ -1416,13 +1426,46 @@
     return "dir";
   }
 
+  // VueTorrent 2.39 起，ServerPathField 的 append-inner 里自带一个文件夹图标
+  // （打开它自己的 ServerPathExplorerDialog，直接调 qBittorrent 的
+  // getDirectoryContent 列服务器目录）。挂上 fnOS 选择器后两个文件夹图标并排：
+  // fnOS 的在左、上游的在右。上游那个既重复，选出来的目录也没走 fnOS 的目录
+  // 授权（qB 进程往往写不进去），这里把它藏掉，只留 fnOS 的选择器。
+  // 只认带 mdi-folder 图标的按钮，append-inner 里的清除按钮等其它元素不碰。
+  function suppressUpstreamExplorer(field) {
+    try {
+      var box = field && field.querySelector ? field.querySelector(".v-field__append-inner") : null;
+      if (!box) { return; }
+      var kids = box.children || [];
+      for (var i = 0; i < kids.length; i++) {
+        var el = kids[i];
+        if (!el || el.nodeType !== 1) { continue; }
+        if (el.classList && el.classList.contains("qb-pick-btn")) { continue; }
+        if (el.getAttribute && el.getAttribute("data-qb-pick-hidden") === "1") { continue; }
+        var hasIcon = !!(el.classList && el.classList.contains("mdi-folder")) ||
+          !!(el.querySelector && el.querySelector(".mdi-folder"));
+        if (!hasIcon) { continue; }
+        el.setAttribute("data-qb-pick-hidden", "1");
+        el.setAttribute("aria-hidden", "true");
+        el.style.display = "none";
+        debug("suppressed upstream folder explorer button");
+      }
+    } catch (e) {
+      debug("suppressUpstreamExplorer failed", e);
+    }
+  }
+
   function decorateVueField(vnode) {
     try {
       var el = vnode.el;
       if (!el || el.nodeType !== 1 || !el.isConnected) { vueStats.skipped++; return; }
       if (el.getAttribute("data-qb-pick") === "vue") {
         // Vuetify 可能重新渲染 append-inner 而丢掉按钮，标记还在就复查一次
-        if (el.querySelector("button.qb-pick-btn")) { return; }
+        if (el.querySelector("button.qb-pick-btn")) {
+          // 我们的按钮还在，但上游的文件夹按钮可能被重渲染新建出来，补一次隐藏
+          suppressUpstreamExplorer(el);
+          return;
+        }
         el.removeAttribute("data-qb-pick");
       }
       var input = el.querySelector ? el.querySelector("input") : null;
@@ -1472,6 +1515,7 @@
         var inputWrap = field.querySelector ? field.querySelector(".v-field__input") : null;
         if (inputWrap) { inputWrap.style.paddingRight = "68px"; }
       }
+      suppressUpstreamExplorer(el);
     } catch (e) {
       debug("decorate vue field failed", e);
     }
@@ -1537,6 +1581,7 @@
     if (isSelectLike(field, input)) { return false; }
     var label = fieldLabel(field);
     return PATH_LABEL_RE.test(label) || TORRENT_COPY_RE.test(label) ||
+      backupDirKind(label) !== "" ||
       (input && input.getAttribute("role") === "combobox" && looksLikeServerPath(String(input.value || "")));
   }
 
@@ -1575,6 +1620,7 @@
       btn.style.zIndex = "3";
       field.appendChild(btn);
     }
+    suppressUpstreamExplorer(root);
     root.setAttribute("data-qb-pick", "vue");
     vueStats.labelFallback++;
   }
@@ -1588,14 +1634,17 @@
         if (marked) {
           // 已挂过：但 Vuetify 重渲染可能把 append-inner 里的按钮丢掉，
           // 兜底路径没有组件 vnode 可以复查，这里自己确认一次，丢了就补。
-          if (marked.querySelector("button.qb-pick-btn")) { continue; }
+          if (marked.querySelector("button.qb-pick-btn")) {
+            suppressUpstreamExplorer(marked);
+            continue;
+          }
           marked.removeAttribute("data-qb-pick");
         }
         var input = field.querySelector("input");
         if (!input) { continue; }
         if (!isPathLikeField(field, input)) { continue; }
         var label = fieldLabel(field);
-        var mode = FILE_PATH_RE.test(label) && !TORRENT_COPY_RE.test(label) ? "file-create" : "dir";
+        var mode = FILE_PATH_RE.test(label) && !TORRENT_COPY_RE.test(label) && backupDirKind(label) === "" ? "file-create" : "dir";
         var root = (field.closest && field.closest(".v-input")) || field;
         if (root.getAttribute("data-qb-pick") === "vue") { continue; }
         decorateVueFieldDom(root, field, input, mode);
@@ -1863,13 +1912,38 @@
   // 「刚选的文件夹消失了」。所以写完 DOM 再补一次 store 同步。
   // 认领规则保守到只认「字段原值恰好等于某个路径类偏好」：宁可少同步，
   // 也不能把无关字段的值写进 preferences。
-  var PREF_PATH_KEYS = ["save_path", "temp_path", "export_dir", "export_dir_fin"];
+  // 5.3 把 .torrent 备份偏好改名并拆成「目录 + 开关」两组新键；VueTorrent 2.39
+  // 起在 WebAPI>=2.16 时只渲染新键、不再有 export_dir/export_dir_fin。两个时代的
+  // 键都在认领表里，按旧值撞到哪一个就写哪一个；标签匹配时新旧键都试。
+  var PREF_PATH_KEYS = ["save_path", "temp_path",
+    "export_dir", "export_dir_fin",
+    "torrent_files_backup_dir", "torrent_files_finished_backup_dir"];
 
   function isSettingsRoute() {
     try {
       var u = String(window.location.hash || "") + "#" + String(window.location.pathname || "");
       return u.indexOf("/settings") >= 0;
     } catch (e) { return false; }
+  }
+
+  // 标签 → .torrent 备份目录语义（「普通备份」还是「完成后备份」）。
+  // 上游 2.39 把这两个字段的文案换成了新词（英文 fallback：Store backup in /
+  // When torrent finished move backup to；旧版是 Copy .torrent files to、以及
+  // 「将已完成下载的 .torrent 文件复制到」这种中文）。两套说法都认，统一返回
+  // 'dir' | 'dirfin' | ''。
+  // 「Store backup .torrent file」是开关的文案不是路径字段，不能中。
+  var BACKUP_DIR_LABEL_RE = /(store\s+backup\s+in|backup\s+dir|备份目录|备份到|保存备份到|torrent\s+file\s+backup\s+dir)/i;
+  var BACKUP_DIR_FIN_LABEL_RE = /(when\s+.*finished.*move\s+backup|finished\s+.*backup\s+to|完成(时|后|的).*(备份|backup)|finished\s+.*backup\s+dir)/i;
+
+  function backupDirKind(text) {
+    var t = String(text || "");
+    if (/(未完成|incomplete|unfinished)/i.test(t)) { return ""; }
+    if (BACKUP_DIR_FIN_LABEL_RE.test(t)) { return "dirfin"; }
+    if (TORRENT_COPY_RE.test(t)) {
+      return /(完成(时|后|的)?|finished|complete(?:\s|$))/i.test(t) ? "dirfin" : "dir";
+    }
+    if (BACKUP_DIR_LABEL_RE.test(t)) { return "dir"; }
+    return "";
   }
 
   // 认领「这个字段对应哪个路径类偏好」。分开成纯函数（不写 store、不碰 DOM），
@@ -1879,21 +1953,40 @@
   // 「导出 .torrent 的目标位置」和「复制种子到」都算成同一类，遇到混合标签
   // （如「保存副本的目录」）还会落到错误的键上。命中多个键时宁可不认，
   // 让用户点「保存」，也别把值写进错误字段。
+  //
+  // .torrent 备份这一族的键名分两代：旧版 export_dir / export_dir_fin，
+  // qBittorrent 5.3 改名为 torrent_files_backup_dir / torrent_files_finished_backup_dir
+  // （VueTorrent 2.39 里按 WebAPI 版本只渲染其中一套）。同一语义两个名字都可能在
+  // preferences 里出现（网关会给旧客户端补旧键），所以按「了哪些键存在」来挑：
+  // 存在新键就用新键，否则用旧键；两边都存在时也优先新键（5.3 页面里是它）。
   function claimPrefPathKey(oldValue, label) {
     try {
       var old = String(oldValue == null ? "" : oldValue);
       var text = String(label || "");
-      var prefer = "";
-      if (/(临时目录|未完成目录|未完成文件|incomplete|temp\s*(dir|folder|directory)|temporary\s*(dir|folder|directory))/i.test(text)) {
-        prefer = "temp_path";
-      } else if (TORRENT_COPY_RE.test(text)) {
-        prefer = /(完成(时|后|的)?|finished|complete(?:\s|$))/i.test(text) &&
-          !/(未完成|incomplete|unfinished)/i.test(text) ? "export_dir_fin" : "export_dir";
-      }
-
       var stores = vuePiniaStores();
       var st = stores ? stores.get("preferences") : null;
       var p = st && st.preferences ? st.preferences : null;
+
+      function pickBackupKey(kind) {
+        var pair = kind === "dirfin"
+          ? ["export_dir_fin", "torrent_files_finished_backup_dir"]
+          : ["export_dir", "torrent_files_backup_dir"];
+        if (p) {
+          for (var j = pair.length - 1; j >= 0; j--) {
+            if (Object.prototype.hasOwnProperty.call(p, pair[j])) { return pair[j]; }
+          }
+        }
+        return pair[0];
+      }
+
+      var prefer = "";
+      if (/(临时目录|未完成目录|未完成文件|incomplete|temp\s*(dir|folder|directory)|temporary\s*(dir|folder|directory))/i.test(text)) {
+        prefer = "temp_path";
+      } else {
+        var bk = backupDirKind(text);
+        if (bk) { prefer = pickBackupKey(bk); }
+      }
+
       var hits = [];
       if (p) {
         for (var i = 0; i < PREF_PATH_KEYS.length; i++) {
@@ -1930,7 +2023,9 @@
       var p = st && st.preferences ? st.preferences : null;
       if (p) { p[claimed.key] = newValue; }
       // 记下最近一次真正用过的目录：取消勾选后清空了 store，重新勾选时要靠它回填
-      if (claimed.key === "export_dir" || claimed.key === "export_dir_fin") {
+      // 新旧两套备份键都要记（2.38 旧界面用旧键，2.39 新界面用新键）。
+      if (claimed.key === "export_dir" || claimed.key === "export_dir_fin" ||
+          claimed.key === "torrent_files_backup_dir" || claimed.key === "torrent_files_finished_backup_dir") {
         rememberExportDir(claimed.key, newValue);
       }
       return { key: claimed.key, unchanged: false };
@@ -1960,13 +2055,16 @@
   // 再勾选就只剩一个空框。
   var EXPORT_MEMO_KEY = "qb-export-dir-memo:" + APP_NAME;
   var exportToggleMemo = (function () {
-    var memo = { export_dir: "", export_dir_fin: "" };
+    var memo = { export_dir: "", export_dir_fin: "",
+      torrent_files_backup_dir: "", torrent_files_finished_backup_dir: "" };
     try {
       var raw = window.localStorage.getItem(EXPORT_MEMO_KEY);
       var saved = raw ? JSON.parse(raw) : null;
       if (saved && typeof saved === "object") {
         if (typeof saved.export_dir === "string") { memo.export_dir = saved.export_dir; }
         if (typeof saved.export_dir_fin === "string") { memo.export_dir_fin = saved.export_dir_fin; }
+        if (typeof saved.torrent_files_backup_dir === "string") { memo.torrent_files_backup_dir = saved.torrent_files_backup_dir; }
+        if (typeof saved.torrent_files_finished_backup_dir === "string") { memo.torrent_files_finished_backup_dir = saved.torrent_files_finished_backup_dir; }
       }
     } catch (e) {
       debug("read export dir memo failed", e);
@@ -1981,8 +2079,14 @@
     } catch (e) {}
   }
 
-  // 标签 → 偏好键。认「将 .torrent 文件复制到」这一族标签，再按有无「完成」
-  // 区分两个字段；「未完成」的那个字段是另一组设置，明确不抢。
+  // 标签 → 偏好键（旧版界面 export_dir / export_dir_fin 的启停勾选框）。
+  //
+  // 只处理旧键。qBittorrent 5.3 把 .torrent 备份改名并拆成「开关 + 目录」两组新键
+  // （torrent_files_backup_enabled + torrent_files_backup_dir 等），VueTorrent 2.39
+  // 在 WebAPI >= 2.16 时渲染新界面：开关直接绑定 *_enabled、目录字段独立，
+  // 取消勾选只是禁用输入框、不动目录——语义已经对了，不需要我们接管。
+  // 这里的「接管」只为一件事：旧界面（2.38 及以前，或 2.39 连老后端）把勾选状态
+  // 从「目录非空」反推，取消勾选不清目录 → 保存无效。见上方长注释。
   function exportToggleKey(label) {
     var text = String(label || "");
     if (!TORRENT_COPY_RE.test(text)) { return ""; }
@@ -2264,11 +2368,6 @@
   }
 })();
 </script>
-
-
-
-
-
 
 
 

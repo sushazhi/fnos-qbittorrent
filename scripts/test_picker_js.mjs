@@ -402,6 +402,94 @@ console.log('\n[3] VueTorrent 组件树装饰与 emit 回填');
 }
 
 // ---------------------------------------------------------------------------
+// 3a2. VueTorrent 2.39：隐藏上游 ServerPathField 自带的文件夹浏览按钮
+// ---------------------------------------------------------------------------
+console.log('\n[3a2] VueTorrent 2.39 上游文件夹按钮隐藏');
+{
+  const dom = makeDom('<!doctype html><html><body><div id="app"></div></body></html>');
+  const win = dom.window;
+  const doc = win.document;
+  await tick();
+
+  function makeFieldWithExplorer() {
+    const field = doc.createElement('div');
+    field.className = 'v-field';
+    field.innerHTML = '<div class="v-field__input"><input role="combobox"></div>' +
+      '<div class="v-field__append-inner">' +
+        '<button class="v-btn v-btn--icon" data-upstream="1">' +
+          '<span class="v-btn__content"><i class="mdi-folder mdi v-icon"></i></span>' +
+        '</button>' +
+      '</div>';
+    doc.getElementById('app').appendChild(field);
+    return field;
+  }
+
+  const dirField = makeFieldWithExplorer();
+  const searchField = makeFieldWithExplorer();
+  const dirVNode = {
+    type: { __name: 'ServerPathField' },
+    props: { 'history-key': 'TORRENT_PATH', title: '默认保存路径（完成时）' },
+    el: dirField,
+    component: { emit() {} },
+    children: null,
+  };
+  const searchVNode = {
+    type: { __name: 'HistoryField' },
+    props: { 'history-key': 'SEARCH_ENGINE_QUERY' },
+    el: searchField,
+    component: null,
+    children: null,
+  };
+  const appEl = doc.getElementById('app');
+  appEl._vnode = { type: { name: 'Root' }, props: null, el: appEl, children: [dirVNode, searchVNode], component: null };
+  appEl.__vue_app__ = { _instance: null, _container: appEl };
+  win.__qbPick.refresh();
+  await tick();
+
+  const box = dirField.querySelector('.v-field__append-inner');
+  const upstream = dirField.querySelector('button[data-upstream]');
+  check('fnOS 选择器按钮仍在 append-inner 左侧',
+    !!box.querySelector('button.qb-pick-btn') && box.firstElementChild.classList.contains('qb-pick-btn'),
+    box.innerHTML);
+  check('上游自带的文件夹按钮被隐藏',
+    upstream.style.display === 'none' && upstream.getAttribute('data-qb-pick-hidden') === '1',
+    upstream.getAttribute('style') || '');
+  check('非路径字段的上游按钮不受影响',
+    searchField.querySelector('button[data-upstream]').style.display !== 'none');
+
+  // 上游重渲染把按钮换成新节点：下一轮扫描要能再次藏掉
+  const fresh = doc.createElement('button');
+  fresh.className = 'v-btn v-btn--icon';
+  fresh.setAttribute('data-upstream', '2');
+  fresh.innerHTML = '<span class="v-btn__content"><i class="mdi-folder mdi v-icon"></i></span>';
+  upstream.parentNode.replaceChild(fresh, upstream);
+  win.__qbPick.refresh();
+  await tick();
+  check('重渲染后新建的上游按钮也会被隐藏', fresh.style.display === 'none', fresh.getAttribute('style') || '');
+
+  // DOM 兜底路径（组件树没匹配到、按标签识别字段）同样隐藏上游按钮
+  const fallbackField = doc.createElement('div');
+  fallbackField.className = 'v-input';
+  fallbackField.innerHTML = '<div class="v-field">' +
+    '<div class="v-label">默认保存路径（完成时）</div>' +
+    '<div class="v-field__input"><input role="combobox"></div>' +
+    '<div class="v-field__append-inner">' +
+      '<button class="v-btn v-btn--icon" data-upstream="3">' +
+        '<span class="v-btn__content"><i class="mdi-folder mdi v-icon"></i></span>' +
+      '</button>' +
+    '</div>' +
+  '</div>';
+  appEl.appendChild(fallbackField);
+  appEl._vnode = { type: { name: 'Root' }, children: [] };
+  win.__qbPick.refresh();
+  await tick();
+  check('兜底路径也隐藏上游文件夹按钮',
+    fallbackField.querySelector('button.qb-pick-btn') &&
+    fallbackField.querySelector('button[data-upstream="3"]').style.display === 'none',
+    fallbackField.innerHTML);
+}
+
+// ---------------------------------------------------------------------------
 // 3b. 组件树匹配不到时的 DOM 兜底（按标签/值识别路径框）
 // ---------------------------------------------------------------------------
 console.log('\n[3b] VueTorrent DOM 兜底');

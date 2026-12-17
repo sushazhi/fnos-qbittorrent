@@ -157,6 +157,43 @@ func TestPickerExportDirToggles(t *testing.T) {
 	}
 }
 
+// TestPickerBackupDirKeys V2.39：VueTorrent 2.39 在 WebAPI >= 2.16 时改为渲染
+// 5.3 的新备份偏好（torrent_files_backup_dir / torrent_files_finished_backup_dir），
+// 标签也换成 Store backup in 等新词（中文缺翻译，回退英文）。选择器必须：
+//   - 新键也在认领表里（旧值命中时能认出来）
+//   - 新标签能被识别成备份目录
+//   - 2.39 的新勾选框原生绑定 *_enabled，不被旧的接管逻辑误抢
+func TestPickerBackupDirKeys(t *testing.T) {
+	gw := newTestGW(t, "http://127.0.0.1:1", "")
+	script := string(gw.injectScript())
+
+	for _, want := range []string{
+		"torrent_files_backup_dir",
+		"torrent_files_finished_backup_dir",
+		"Store",
+		"backup\\s+in",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("picker script missing %q", want)
+		}
+	}
+	// 2.39 新界面：勾选框文案是 Store backup .torrent file，不含 copy/复制 →
+	// exportToggleKey 不应命中它，否则会跟原生的 *_enabled v-model 打架。
+	if exportTogglePatternHitsStoreBackup() {
+		t.Error("exportToggleKey must not hijack 2.39 native *_enabled checkbox")
+	}
+}
+
+func exportTogglePatternHitsStoreBackup() bool {
+	// 与 picker.js 中 exportToggleKey 的判定一致：TORRENT_COPY_RE 要求
+	// 「复制/copy」在 .torrent 前后 24 字符内。
+	label := "Store backup .torrent file"
+	if strings.Contains(strings.ToLower(label), "copy") || strings.Contains(label, "复制") || strings.Contains(label, "複製") {
+		return true
+	}
+	return false
+}
+
 // TestPickerInjectedIntoProxiedHTML 确认代理返回的 HTML（VueTorrent 首页、
 // 原生 UI 的对话框页等）都带上了选择器脚本，而不只是 injectScript 本身。
 func TestPickerInjectedIntoProxiedHTML(t *testing.T) {

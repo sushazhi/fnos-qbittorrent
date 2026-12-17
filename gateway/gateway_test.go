@@ -1142,10 +1142,10 @@ func TestSetPreferencesKeepsWebUIPassword(t *testing.T) {
 	}
 }
 
-// TestSetPrefPathExportDir 复现「将 .torrent 文件复制到」字段的链路：
-// 选完目录先经 /api/set-pref-path 实时写入（新键名 + 启用开关 + conf），
-// 随后 VueTorrent「保存」转发整份快照时，网关只做键名补齐与未知键剔除，
-// 不按「旧值 → 新值」猜意图。
+// TestSetPrefPathExportDir 复现「将 .torrent 文件复制到」字段的链路（2.39 新键）：
+// 选完目录先经 /api/set-pref-path 实时写入（torrent_files_backup_dir +
+// torrent_files_backup_enabled + conf），随后 VueTorrent「保存」转发整份快照时，
+// 网关原样转发，不按「旧值 → 新值」猜意图。
 func TestSetPrefPathExportDir(t *testing.T) {
 	bodies := make(chan string, 8)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1169,7 +1169,7 @@ func TestSetPrefPathExportDir(t *testing.T) {
 
 	newDir := filepath.Join(t.TempDir(), "torrents")
 	oldDir := "/vol1/old-torrents"
-	body := fmt.Sprintf(`{"key":"export_dir","path":%q}`, newDir)
+	body := fmt.Sprintf(`{"key":"torrent_files_backup_dir","path":%q}`, newDir)
 	r := newReq("POST", appPrefix+"/api/set-pref-path", strings.NewReader(body))
 	r.Header.Set("X-Qbt-Token", gw.apiToken)
 	r.Header.Set("Content-Type", "application/json")
@@ -1178,14 +1178,30 @@ func TestSetPrefPathExportDir(t *testing.T) {
 	}
 	// 排掉网关自己实时应用时发的那次 setPreferences
 	select {
-	case <-bodies:
+	case raw := <-bodies:
+		parsed, err := url.ParseQuery(raw)
+		if err != nil {
+			t.Fatalf("forwarded body is not a form: %q", raw)
+		}
+		var prefs map[string]any
+		if err := json.Unmarshal([]byte(parsed.Get("json")), &prefs); err != nil {
+			t.Fatalf("forwarded json invalid: %q", parsed.Get("json"))
+		}
+		if got, _ := prefs["torrent_files_backup_dir"].(string); got != newDir {
+			t.Fatalf("应发送新键 torrent_files_backup_dir=%q，got %v", newDir, prefs["torrent_files_backup_dir"])
+		}
+		if got, _ := prefs["torrent_files_backup_enabled"].(bool); !got {
+			t.Fatal("选完目录必须把 torrent_files_backup_enabled 打开")
+		}
+		if _, has := prefs["export_dir"]; has {
+			t.Fatalf("不该再发旧键 export_dir: %v", prefs["export_dir"])
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("upstream 没收到实时应用的 setPreferences")
 	}
 
-	// VueTorrent 保存：快照里 export_dir 还是旧目录，save_path 未动。
-	// 网关按原样转发，不做「旧值替换」——见 TestSetPreferencesSavePathOverride。
-	stale := fmt.Sprintf(`{"save_path":"/vol1/dl","export_dir":%q,"export_dir_fin":"","max_ratio":"1"}`, oldDir)
+	// VueTorrent 保存：提交新键快照。网关按原样转发，不做「旧值替换」。
+	stale := fmt.Sprintf(`{"save_path":"/vol1/dl","torrent_files_backup_dir":%q,"torrent_files_backup_enabled":true,"max_ratio":"1"}`, oldDir)
 	form := url.Values{"json": {stale}}.Encode()
 	req := newReq("POST", appPrefix+"/api/v2/app/setPreferences", strings.NewReader(form))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -1202,11 +1218,11 @@ func TestSetPrefPathExportDir(t *testing.T) {
 		if err := json.Unmarshal([]byte(parsed.Get("json")), &prefs); err != nil {
 			t.Fatalf("forwarded json invalid: %q", parsed.Get("json"))
 		}
-		if got := prefs["export_dir"]; got != oldDir {
-			t.Fatalf("export_dir = %v, 应原样转发 %q", got, oldDir)
+		if got := prefs["torrent_files_backup_dir"]; got != oldDir {
+			t.Fatalf("torrent_files_backup_dir = %v, 应原样转发 %q", got, oldDir)
 		}
-		if got := prefs["export_dir_fin"]; got != "" {
-			t.Fatalf("export_dir_fin 不应被误改: %v", got)
+		if got := prefs["torrent_files_backup_enabled"]; got != true {
+			t.Fatalf("torrent_files_backup_enabled 不应被误改: %v", got)
 		}
 		if got := prefs["save_path"]; got != "/vol1/dl" {
 			t.Fatalf("save_path 不应被误改: %v", got)
@@ -1244,14 +1260,14 @@ func TestSetPrefPathUsesAPIKeyWhenForbidden(t *testing.T) {
 			v := stored
 			mu.Unlock()
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(fmt.Sprintf(`{"export_dir":%q}`, v)))
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"torrent_files_backup_dir":%q}`, v)))
 		case strings.HasSuffix(r.URL.Path, "/app/setPreferences"):
 			body, _ := io.ReadAll(r.Body)
 			form, _ := url.ParseQuery(string(body))
 			var prefs map[string]string
 			_ = json.Unmarshal([]byte(form.Get("json")), &prefs)
 			mu.Lock()
-			stored = prefs["export_dir"]
+			stored = prefs["torrent_files_backup_dir"]
 			mu.Unlock()
 			w.WriteHeader(http.StatusOK)
 		default:
@@ -1268,7 +1284,7 @@ func TestSetPrefPathUsesAPIKeyWhenForbidden(t *testing.T) {
 	gw := newTestGW(t, upstream.URL, cfg)
 
 	dir := t.TempDir()
-	body := fmt.Sprintf(`{"key":"export_dir","path":%q}`, dir)
+	body := fmt.Sprintf(`{"key":"torrent_files_backup_dir","path":%q}`, dir)
 	r := newReq("POST", appPrefix+"/api/set-pref-path", strings.NewReader(body))
 	r.Header.Set("X-Qbt-Token", gw.apiToken)
 	r.Header.Set("Content-Type", "application/json")
@@ -1280,7 +1296,7 @@ func TestSetPrefPathUsesAPIKeyWhenForbidden(t *testing.T) {
 	got := stored
 	mu.Unlock()
 	if got != dir {
-		t.Fatalf("上游收到的 export_dir = %q, want %q", got, dir)
+		t.Fatalf("上游收到的 torrent_files_backup_dir = %q, want %q", got, dir)
 	}
 
 	// 配置里没有 API Key 且登录也失败时，必须明确报错，不能假装成功。
@@ -1315,7 +1331,7 @@ func TestPrefPathRetryAfterAsyncApply(t *testing.T) {
 				snapshot = "" // 第一次回读仍是旧快照
 			}
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(fmt.Sprintf(`{"export_dir":%q}`, snapshot)))
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"torrent_files_backup_dir":%q}`, snapshot)))
 			return
 		}
 		if strings.HasSuffix(r.URL.Path, "/app/setPreferences") {
@@ -1324,7 +1340,7 @@ func TestPrefPathRetryAfterAsyncApply(t *testing.T) {
 			var prefs map[string]string
 			_ = json.Unmarshal([]byte(form.Get("json")), &prefs)
 			mu.Lock()
-			stored = prefs["export_dir"]
+			stored = prefs["torrent_files_backup_dir"]
 			mu.Unlock()
 		}
 		w.WriteHeader(http.StatusOK)
@@ -1338,7 +1354,7 @@ func TestPrefPathRetryAfterAsyncApply(t *testing.T) {
 	gw := newTestGW(t, upstream.URL, cfg)
 
 	dir := t.TempDir()
-	body := fmt.Sprintf(`{"key":"export_dir","path":%q}`, dir)
+	body := fmt.Sprintf(`{"key":"torrent_files_backup_dir","path":%q}`, dir)
 	r := newReq("POST", appPrefix+"/api/set-pref-path", strings.NewReader(body))
 	r.Header.Set("X-Qbt-Token", gw.apiToken)
 	r.Header.Set("Content-Type", "application/json")
@@ -1352,10 +1368,9 @@ func TestPrefPathRetryAfterAsyncApply(t *testing.T) {
 	}
 }
 
-// TestSetPrefPathRenamedKeysOn53 覆盖 qBittorrent 5.3 的改名：
-// export_dir / export_dir_fin 变成 torrent_files_backup_dir(_fin)，
-// 旧键会被静默忽略（HTTP 200 但不生效）。网关必须新老键名一起发，
-// 并把 *_enabled 开关打开，否则 .torrent 复制目录永远是空。
+// TestSetPrefPathRenamedKeysOn53 覆盖 qBittorrent 5.3 的新键名：
+// VueTorrent 2.39 直接发 torrent_files_backup_dir(_finished_backup_dir)，
+// 网关只发这一个键并在旁边打开 *_enabled 开关；不再带旧键 export_dir。
 func TestSetPrefPathRenamedKeysOn53(t *testing.T) {
 	var mu sync.Mutex
 	stored := ""
@@ -1402,7 +1417,7 @@ func TestSetPrefPathRenamedKeysOn53(t *testing.T) {
 	gw := newTestGW(t, upstream.URL, cfg)
 
 	dir := t.TempDir()
-	body := fmt.Sprintf(`{"key":"export_dir","path":%q}`, dir)
+	body := fmt.Sprintf(`{"key":"torrent_files_backup_dir","path":%q}`, dir)
 	r := newReq("POST", appPrefix+"/api/set-pref-path", strings.NewReader(body))
 	r.Header.Set("X-Qbt-Token", gw.apiToken)
 	r.Header.Set("Content-Type", "application/json")
@@ -1431,13 +1446,17 @@ func TestSetPrefPathRenamedKeysOn53(t *testing.T) {
 	}
 }
 
-// TestPreferencesGETAliasesRenamedKeys 覆盖读取侧：5.3 的 preferences 里没有
-// export_dir，前端字段就会永远为空。网关必须在响应里补上旧键名。
-func TestPreferencesGETAliasesRenamedKeys(t *testing.T) {
+// TestPreferencesGETPassesThroughNewKeys 覆盖读取侧：VueTorrent 2.39 自己按
+// WebAPI 版本使用 5.3 的 torrent_files_* 新键，网关不再做旧键别名翻译——
+// 响应原样透传，既不丢新键，也不塞进前端不渲染的 export_dir / export_dir_fin。
+func TestPreferencesGETPassesThroughNewKeys(t *testing.T) {
+	body := `{"save_path":"/vol1/dl",` +
+		`"torrent_files_backup_dir":"backup","torrent_files_backup_enabled":false,` +
+		`"torrent_files_finished_backup_dir":"/vol1/1000/pt","torrent_files_finished_backup_dir_enabled":true}`
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasSuffix(r.URL.Path, "/app/preferences") {
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"save_path":"/vol1/dl","torrent_files_backup_dir":"/vol1/1000/pt","torrent_files_finished_backup_dir":""}`))
+			_, _ = w.Write([]byte(body))
 			return
 		}
 		w.WriteHeader(http.StatusOK)
@@ -1454,64 +1473,24 @@ func TestPreferencesGETAliasesRenamedKeys(t *testing.T) {
 	if w.Code != http.StatusOK {
 		t.Fatalf("preferences status = %d", w.Code)
 	}
-	var prefs map[string]any
-	if err := json.Unmarshal(w.Body.Bytes(), &prefs); err != nil {
-		t.Fatalf("响应不是 JSON: %q", w.Body.String())
-	}
-	if got, _ := prefs["export_dir"].(string); got != "/vol1/1000/pt" {
-		t.Fatalf("export_dir 别名应补齐为 /vol1/1000/pt，got %v", prefs["export_dir"])
-	}
-	if got, _ := prefs["export_dir_fin"].(string); got != "" {
-		t.Fatalf("export_dir_fin 别名应为空串，got %v", prefs["export_dir_fin"])
-	}
-	if got, _ := prefs["save_path"].(string); got != "/vol1/dl" {
-		t.Fatalf("其它键不应被改动，got %v", prefs["save_path"])
-	}
-}
-
-// TestPreferencesGETDisabledBackupDirIsEmpty 覆盖「取消勾选 → 保存 → 重开设置页
-// 又勾上了」：5.3 的 torrent_files_backup_dir 在没配过目录时返回默认值 "backup"
-// 而不是空串，而前端勾选框是按 export_dir 非空推导的。关闭状态必须回空串，
-// 否则用户怎么取消都取消不掉。
-func TestPreferencesGETDisabledBackupDirIsEmpty(t *testing.T) {
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasSuffix(r.URL.Path, "/app/preferences") {
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"save_path":"/vol1/dl",` +
-				`"torrent_files_backup_dir":"backup","torrent_files_backup_enabled":false,` +
-				`"torrent_files_finished_backup_dir":"/vol1/1000/pt","torrent_files_finished_backup_dir_enabled":true}`))
-			return
-		}
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer upstream.Close()
-
-	cfg := filepath.Join(t.TempDir(), "qBittorrent.conf")
-	if err := os.WriteFile(cfg, []byte("[BitTorrent]\nSession\\DefaultSavePath=/vol1/dl\n"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	gw := newTestGW(t, upstream.URL, cfg)
-
-	w := serve(gw, newReq("GET", appPrefix+"/api/v2/app/preferences", nil))
-	if w.Code != http.StatusOK {
-		t.Fatalf("preferences status = %d", w.Code)
+	if got := strings.TrimSpace(w.Body.String()); got != body {
+		t.Fatalf("preferences 应原样透传，\n got: %s\nwant: %s", got, body)
 	}
 	var prefs map[string]any
 	if err := json.Unmarshal(w.Body.Bytes(), &prefs); err != nil {
 		t.Fatalf("响应不是 JSON: %q", w.Body.String())
 	}
-	// 关着：哪怕是默认值 backup，对前端也必须是空串（空串 = 未勾选）
-	if got, _ := prefs["export_dir"].(string); got != "" {
-		t.Fatalf("关闭状态下 export_dir 应为空串，got %v", prefs["export_dir"])
+	if _, has := prefs["export_dir"]; has {
+		t.Fatalf("不该再补旧键 export_dir 别名: %v", prefs["export_dir"])
 	}
-	// 开着：照常回目录
-	if got, _ := prefs["export_dir_fin"].(string); got != "/vol1/1000/pt" {
-		t.Fatalf("开启状态下 export_dir_fin 应为目录，got %v", prefs["export_dir_fin"])
+	if _, has := prefs["export_dir_fin"]; has {
+		t.Fatalf("不该再补旧键 export_dir_fin 别名: %v", prefs["export_dir_fin"])
 	}
 }
 
 // TestSetPreferencesRecheckboxReopensBackupDir 覆盖「取消勾选 → 再勾上 → 保存」：
-// store 里的新键与开关还是上一次的清空快照，网关必须按旧键把目录和开关一起打开。
+// 2.39 的勾选框直接绑定 torrent_files_backup_enabled 开关，重新勾上时由前端把
+// 目录与开关一起提交；网关原样转发，不再做新旧键互翻，也不塞旧键 export_dir。
 func TestSetPreferencesRecheckboxReopensBackupDir(t *testing.T) {
 	bodies := make(chan string, 4)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1536,8 +1515,7 @@ func TestSetPreferencesRecheckboxReopensBackupDir(t *testing.T) {
 	}
 	gw := newTestGW(t, upstream.URL, cfg)
 
-	payload := `{"export_dir":"/vol1/1000/pt","torrent_files_backup_dir":"",` +
-		`"torrent_files_backup_enabled":false,"save_path":"/vol1/dl"}`
+	payload := `{"torrent_files_backup_dir":"/vol1/1000/pt","torrent_files_backup_enabled":true,"save_path":"/vol1/dl"}`
 	form := url.Values{"json": {payload}}.Encode()
 	req := newReq("POST", appPrefix+"/api/v2/app/setPreferences", strings.NewReader(form))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
@@ -1560,14 +1538,17 @@ func TestSetPreferencesRecheckboxReopensBackupDir(t *testing.T) {
 		if got, _ := prefs["torrent_files_backup_enabled"].(bool); !got {
 			t.Fatal("重新勾选时启用开关必须为 true")
 		}
+		if _, has := prefs["export_dir"]; has {
+			t.Fatalf("不该再补旧键 export_dir: %v", prefs["export_dir"])
+		}
 	case <-time.After(3 * time.Second):
 		t.Fatal("upstream 没收到 setPreferences")
 	}
 }
 
 // TestSetPreferencesHonorsClearedExportDir 覆盖「取消勾选 → 保存」：
-// 用户提交的空目录必须原样发出去（早先按旧快照改写会让关闭操作永远不生效），
-// 同时配置文件里的旧值要一起清掉，免得重启后又被捡回来。
+// 用户提交的空目录与关闭的开关必须原样发出去（早先按旧快照改写会让关闭操作
+// 永远不生效），同时配置文件里的旧值要一起清掉，免得重启后又被捡回来。
 func TestSetPreferencesHonorsClearedExportDir(t *testing.T) {
 	bodies := make(chan string, 4)
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -1590,9 +1571,9 @@ func TestSetPreferencesHonorsClearedExportDir(t *testing.T) {
 	}
 	gw := newTestGW(t, upstream.URL, cfg)
 
-	// 用户取消「将 .torrent 文件复制到」的勾选后保存：export_dir 为空，
-	// 而 store 里可能还留着刚选好的新键路径（选完目录已实时写入过）。
-	payload := `{"export_dir":"","torrent_files_backup_dir":"/vol1/1000/pt","save_path":"/vol1/dl"}`
+	// 用户取消「将 .torrent 文件复制到」的勾选后保存：2.39 提交的是新键
+	// torrent_files_backup_enabled=false（输入框禁用，目录值可能仍是旧的）。
+	payload := `{"torrent_files_backup_dir":"","torrent_files_backup_enabled":false,"save_path":"/vol1/dl"}`
 	form := url.Values{"json": {payload}}.Encode()
 	req := newReq("POST", appPrefix+"/api/v2/app/setPreferences", strings.NewReader(form))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")

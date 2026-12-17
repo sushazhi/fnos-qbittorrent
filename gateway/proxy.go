@@ -386,33 +386,6 @@ func (gw *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) bool {
 		return false
 	}
 
-	// 14.5) GET /api/v2/app/preferences：补齐前端在用的旧键名。
-	// qBittorrent 5.3 把 export_dir / export_dir_fin 改名成
-	// torrent_files_backup_dir(_fin)，不再返回旧键；VueTorrent 的
-	// 「将 .torrent 文件复制到」因此永远是空框，看着就是「选完又变空」。
-	if r.Method == http.MethodGet && pathOnly(path) == "/api/v2/app/preferences" && resp.StatusCode == http.StatusOK {
-		data, err := io.ReadAll(resp.Body)
-		if err != nil {
-			logf("read upstream preferences failed: %v", err)
-			http.Error(w, "Bad Gateway", http.StatusBadGateway)
-			return false
-		}
-		plain := data
-		if contentEncoding != "" {
-			if raw, ok := decompressBody(data, contentEncoding); ok {
-				plain = raw
-				h.Del("Content-Encoding")
-			}
-		}
-		out := aliasPreferences(plain)
-		h.Set("Content-Length", strconv.Itoa(len(out)))
-		w.WriteHeader(resp.StatusCode)
-		if !isHead {
-			_, _ = w.Write(out)
-		}
-		return false
-	}
-
 	// 15) 可缓存的静态资源：整读 → 入缓存 → 回写。
 	// 只缓存 200：206 是 Range 片段，缓存键里没有 Range，缓存下来会把
 	// 半截内容当成完整文件反复发给别人。
