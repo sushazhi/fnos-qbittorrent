@@ -85,6 +85,9 @@ jobs:
           if [ -s /tmp/gofmt.out ]; then
             echo "::error::以下 Go 文件未 gofmt："
             cat /tmp/gofmt.out
+            echo "::group::gofmt 具体差异"
+            gofmt -d $(cat /tmp/gofmt.out)
+            echo "::endgroup::"
             exit 1
           fi
           go vet ./...
