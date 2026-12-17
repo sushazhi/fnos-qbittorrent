@@ -22,6 +22,7 @@
     background: rgba(10, 132, 255, .12); color: #0a84ff; font-size: 22px;
   }
   #qb-msg { font-size: 15px; font-weight: 600; margin-bottom: 8px; }
+  #qb-back { margin-top: 14px; padding: 8px 14px; border: 0; border-radius: 8px; background: #0a84ff; color: #fff; font: inherit; }
   .hint { color: #6b7280; font-size: 12px; }
   @media (prefers-color-scheme: dark) {
     body { background: #16181d; color: #eceef3; }
@@ -34,7 +35,8 @@
 <div class="card">
   <div class="icon">✓</div>
   <div id="qb-msg">正在返回选择结果…</div>
-  <div class="hint" id="qb-hint" hidden>请回到 qBittorrent 页面手动重新选择。</div>
+  <div class="hint" id="qb-hint" hidden>结果已发送；如页面没有自动切换，请返回 qBittorrent 页面。</div>
+  <button id="qb-back" type="button" hidden>返回 qBittorrent</button>
 </div>
 <script>
 /*
@@ -43,8 +45,9 @@
  * 系统授权完成后会把 status / error / method / appName / state / path(JSON) 拼在
  * redirectUri 上；本页只做三件事：
  *   1. 解析 query（不信任内容，全部按字符串/数组过滤）；
- *   2. 同源校验后 window.opener.postMessage 回原页面（原页面按 state 匹配请求）；
- *   3. 关闭自身。
+ *   2. 优先用 opener.postMessage；没有 opener 时写入同源 localStorage，
+ *      由仍在后台的应用页通过 storage 事件接收；
+ *   3. 尝试关闭回调页，并提供显式返回入口。
  * 本页不渲染用户输入，也不加载任何外部资源，CSP 由网关下发为 default-src 'none'。
  */
 (function () {
@@ -105,14 +108,33 @@
   } catch (e) {}
 
   if (!delivered) {
-    // 没有 opener（被 noopener、移动端或用户手动打开）：结果没法自动回填，
-    // 至少把路径暂存下来，并给用户明确的下一步提示。
+    // opener 在移动端 WebView 中可能为空，但原应用页通常仍在后台。
+    // localStorage 在同源标签/窗口间共享，storage 事件可把结果送回原页面。
+    var stored = false;
     try {
-      sessionStorage.setItem('qbPickLastResult', JSON.stringify(payload));
+      if (payload.state) {
+        localStorage.setItem('qbPickResult:' + payload.state, JSON.stringify(payload));
+        stored = true;
+      }
     } catch (e) {}
     var hint = document.getElementById('qb-hint');
+    var back = document.getElementById('qb-back');
     if (hint) { hint.hidden = false; }
-    msg.textContent = ok ? '已选择目录（未检测到应用窗口）' : '授权未完成';
+    if (back) {
+      back.hidden = false;
+      back.addEventListener('click', function () {
+        try { window.history.back(); } catch (e) {}
+      });
+    }
+    msg.textContent = stored
+      ? (ok ? '选择结果已发送，请返回应用页面…' : '授权结果已发送，请返回应用页面…')
+      : '无法发送结果，请返回应用页面后重新选择';
+    setTimeout(function () {
+      try { window.close(); } catch (e) {}
+      setTimeout(function () {
+        if (!window.closed && back) { back.hidden = false; }
+      }, 250);
+    }, 180);
   } else {
     setTimeout(function () {
       try { window.close(); } catch (e) {}
