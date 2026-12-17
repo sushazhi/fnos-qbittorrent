@@ -4,7 +4,7 @@
  */
 
 /**
- * 目录选择器前端行为回归（本地可选测试，CI 不跑）。
+ * 目录选择器前端行为回归（CI 与本地均可运行）。
  *
  * 覆盖 gateway/assets/picker.js.tmpl 的核心行为：
  *   1. 原生 WebUI：.pathDirectory / 动态监视文件夹 / .pathFile 装饰，WebUI 静态目录排除；
