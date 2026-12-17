@@ -804,6 +804,16 @@ console.log('\\n[6.1] 无 opener 跨窗口结果回传');
   clickButton(input);
   const state = authState(win.__opened[win.__opened.length - 1].href);
   const payload = { type: 'qb:pick', state, status: 'success', method: 'pickUserFile', paths: ['/vol1/mobile-dl'] };
+  win.localStorage.setItem('qbPickResult:' + state, JSON.stringify(payload));
+  const wrong = Object.assign({}, payload, { state: 'another-request' });
+  win.dispatchEvent(new win.StorageEvent('storage', {
+    key: 'qbPickResult:another-request',
+    newValue: JSON.stringify(wrong),
+    oldValue: null,
+    url: 'http://nas.local/app/qbittorrent/__qb-pick-callback.html'
+  }));
+  await tick(20);
+  check('不匹配的 state 不会回填', input.value === '');
   win.dispatchEvent(new win.StorageEvent('storage', {
     key: 'qbPickResult:' + state,
     newValue: JSON.stringify(payload),
