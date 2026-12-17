@@ -336,14 +336,14 @@ console.log('\n[3] VueTorrent 组件树装饰与 emit 回填');
     type: { __name: 'ServerPathField' },
     props: { 'history-key': 'TORRENT_PATH', title: '默认保存路径' },
     el: dirField,
-    component: { emit(ev, v) { win.__emitted = [ev, v]; } },
+    component: { vnode: { props: { 'onUpdate:modelValue': true } }, emit(ev, v) { win.__emitted = [ev, v]; } },
     children: null,
   };
   const fileVNode = {
     type: { __name: 'ServerPathField' },
     props: { 'history-key': 'TORRENT_PATH', rules: [(e) => !e || e.endsWith('.torrent')] },
     el: fileField,
-    component: { emit(ev, v) { win.__emittedFile = [ev, v]; } },
+    component: { vnode: { props: { 'onUpdate:modelValue': true } }, emit(ev, v) { win.__emittedFile = [ev, v]; } },
     children: null,
   };
   // 「移动种子」：MoveTorrentDialog 里是普通 HistoryField（带 history-key），必须靠祖先识别
@@ -600,6 +600,8 @@ console.log('\n[3c] 真实中文标签识别');
     fields[4].querySelector('input').value);
 
   // 已有文件名时：只换目录、保留文件名，提示显示最终文件路径
+  // 等待首次回填的延迟复核完成，避免它覆盖第二次选择前手动输入的文件名。
+  await tick(80);
   fields[4].querySelector('input').value = '/old/movie.torrent';
   clickButton(fields[4].querySelector('input'));
   deliver(win, authState(win.__opened[win.__opened.length - 1].href), ['/vol1/1000/torrents']);
@@ -806,7 +808,7 @@ console.log('\n[6] 授权回调页');
   check('无 opener 时不再依赖 sessionStorage', !noOpener.win.sessionStorage.getItem('qbPickLastResult'));
   check('无 opener 时显示返回应用入口', !noOpener.win.document.getElementById('qb-back').hidden);
   noOpener.win.localStorage.setItem('qbPickAck:x4', String(Date.now()));
-  await new Promise((resolve) => setTimeout(resolve, 130));
+  await new Promise((resolve) => setTimeout(resolve, 260));
   check('收到原页面 ACK 后关闭回调页', noOpener.isClosed());
 }
 
