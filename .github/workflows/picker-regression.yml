@@ -1,0 +1,33 @@
+name: Picker regression
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'gateway/assets/picker.js.tmpl'
+      - 'gateway/assets/pick-callback.html'
+      - 'scripts/test_picker_js.mjs'
+      - '.github/workflows/picker-regression.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'gateway/assets/picker.js.tmpl'
+      - 'gateway/assets/pick-callback.html'
+      - 'scripts/test_picker_js.mjs'
+      - '.github/workflows/picker-regression.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  picker-regression:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install jsdom
+        run: npm install --no-save jsdom@26
+      - name: Run picker regression tests
+        run: node scripts/test_picker_js.mjs
