@@ -787,6 +787,9 @@ console.log('\n[6] 授权回调页');
   check('无 opener 时写入同源共享结果', !!noOpener.win.localStorage.getItem('qbPickResult:x4'));
   check('无 opener 时不再依赖 sessionStorage', !noOpener.win.sessionStorage.getItem('qbPickLastResult'));
   check('无 opener 时显示返回应用入口', !noOpener.win.document.getElementById('qb-back').hidden);
+  noOpener.win.localStorage.setItem('qbPickAck:x4', String(Date.now()));
+  await new Promise((resolve) => setTimeout(resolve, 130));
+  check('收到原页面 ACK 后关闭回调页', noOpener.isClosed());
 }
 
 // ---------------------------------------------------------------------------
