@@ -73,7 +73,8 @@ jobs:
       - name: Set up Go
         uses: actions/setup-go@v7
         with:
-          go-version: 'stable'
+          # 与 gateway/go.mod 保持一致，避免 stable 漂移导致 gofmt/vet 行为变化。
+          go-version-file: gateway/go.mod
           cache: false
 
       - name: Vet and test Go gateway
