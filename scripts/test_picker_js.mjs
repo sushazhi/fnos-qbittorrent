@@ -12,7 +12,8 @@
  *   3. 取消 / 弹窗被拦 / 空页面 / 非网关页面 等降级路径；
  *   4. VueTorrent：组件树里的 ServerPathField 装饰、emit('update:modelValue') 回填、
  *      创建种子（.torrent 规则）走「选目录 + 补文件名」；
- *   5. iframe：Penpal 桥直调 pickUserFile，桥不可用回退授权路由；标题栏「选择下载目录」。
+ *   5. iframe：Penpal 桥直调 pickUserFile，桥不可用回退授权路由；标题栏「选择下载目录」；
+ *   6. 移动端无 opener：localStorage/storage 事件跨窗口回传、state 校验与重复结果防护。
  *
  * 依赖 jsdom（不在仓库依赖里，按需安装）：
  *
@@ -783,9 +784,41 @@ console.log('\n[6] 授权回调页');
     JSON.stringify(denied.sent[0] && denied.sent[0].m));
 
   const noOpener = run('?status=success&state=x4&path=' + encodeURIComponent('["/vol1/x"]'), false);
-  check('无 opener 时暂存结果，供返回后提示',
-    !!noOpener.win.sessionStorage.getItem('qbPickLastResult'));
-  check('无 opener 时不关窗', !noOpener.isClosed());
+  check('无 opener 时写入同源共享结果', !!noOpener.win.localStorage.getItem('qbPickResult:x4'));
+  check('无 opener 时不再依赖 sessionStorage', !noOpener.win.sessionStorage.getItem('qbPickLastResult'));
+  check('无 opener 时显示返回应用入口', !noOpener.win.document.getElementById('qb-back').hidden);
+}
+
+// ---------------------------------------------------------------------------
+// 6.1 移动端无 opener：通过 storage 事件把结果交回原页面
+// ---------------------------------------------------------------------------
+console.log('\\n[6.1] 无 opener 跨窗口结果回传');
+{
+  const dom = makeDom('<!doctype html><html><body><input id="mobile" class="pathDirectory"></body></html>');
+  const win = dom.window;
+  await tick();
+  const input = win.document.querySelector('#mobile');
+  clickButton(input);
+  const state = authState(win.__opened[win.__opened.length - 1].href);
+  const payload = { type: 'qb:pick', state, status: 'success', method: 'pickUserFile', paths: ['/vol1/mobile-dl'] };
+  win.dispatchEvent(new win.StorageEvent('storage', {
+    key: 'qbPickResult:' + state,
+    newValue: JSON.stringify(payload),
+    oldValue: null,
+    url: 'http://nas.local/app/qbittorrent/__qb-pick-callback.html'
+  }));
+  await tick(80);
+  check('storage 事件匹配当前 state', input.value === '/vol1/mobile-dl', input.value);
+  check('消费结果后清理共享结果', !win.localStorage.getItem('qbPickResult:' + state));
+  check('消费结果后写入 ACK', !!win.localStorage.getItem('qbPickAck:' + state));
+  win.dispatchEvent(new win.StorageEvent('storage', {
+    key: 'qbPickResult:' + state,
+    newValue: JSON.stringify(payload),
+    oldValue: null,
+    url: 'http://nas.local/app/qbittorrent/__qb-pick-callback.html'
+  }));
+  await tick(30);
+  check('重复回调不会重复处理', input.value === '/vol1/mobile-dl');
 }
 
 // ---------------------------------------------------------------------------
