@@ -7,7 +7,7 @@
  * 目录选择器前端行为回归（CI 与本地均可运行）。
  *
  * 覆盖 gateway/assets/picker.js.tmpl 的核心行为：
- *   1. 原生 WebUI：.pathDirectory / 动态监视文件夹 / .pathFile 装饰，WebUI 静态目录排除；
+ *   1. 应用内嵌原生 WebUI：.pathDirectory / 动态监视文件夹 / .pathFile 装饰，静态目录排除；
  *   2. 独立标签页：window.open('/app-auth/pick-user-file?...') + 回调 postMessage 回填；
  *   3. 取消 / 弹窗被拦 / 空页面 / 非网关页面 等降级路径；
  *   4. VueTorrent：组件树里的 ServerPathField 装饰、emit('update:modelValue') 回填、
@@ -94,6 +94,15 @@ function makeDom(html, opts = {}) {
   const url = opts.url || 'http://nas.local' + PREFIX + '/';
   const dom = new JSDOM(html, { url, runScripts: 'outside-only', pretendToBeVisual: true });
   const win = dom.window;
+  // 默认模拟 qBittorrent 原生 WebUI 嵌在应用页面中的 iframe。
+  // 独立标签页必须显式传入 standalone:true，避免把已禁用的场景误当成可用场景测试。
+  if (!opts.standalone) {
+    Object.defineProperty(win, 'self', { value: {}, configurable: true });
+    Object.defineProperty(win, 'parent', {
+      value: { location: { pathname: PREFIX + '/' } },
+      configurable: true,
+    });
+  }
   win.__opened = [];
   win.__fetches = [];
   win.__probed = [];
@@ -160,7 +169,7 @@ function deliver(win, state, paths, status = 'success') {
 // ---------------------------------------------------------------------------
 // 1. 原生 WebUI：字段装饰 + 独立标签页授权回填
 // ---------------------------------------------------------------------------
-console.log('\n[1] 原生 WebUI 字段装饰 + 独立标签页授权');
+console.log('\n[1] 应用内嵌原生 WebUI 字段装饰 + 授权回填');
 {
   const dom = makeDom(`<!doctype html><html><body>
     <div><label for="savepath_text">Default Save Path:</label>
