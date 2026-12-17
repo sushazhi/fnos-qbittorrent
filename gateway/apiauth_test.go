@@ -155,14 +155,14 @@ func TestBrowserAuthKeyScopes(t *testing.T) {
 	gw.keyAuth.mu.Unlock()
 
 	cases := map[string]string{
-		"/api/v2/torrents/info":  "qbt_scoped",
-		"/api/v2/sync/maindata":  "qbt_scoped",
-		"/api/v2/auth/login":     "",
-		"/api/v2/auth/logout":    "",
-		"/assets/app.js":         "",
-		"/":                      "",
-		"/api/set-save-path":     "",
-		"/api/v2x/not-an-api":    "",
+		"/api/v2/torrents/info": "qbt_scoped",
+		"/api/v2/sync/maindata": "qbt_scoped",
+		"/api/v2/auth/login":    "",
+		"/api/v2/auth/logout":   "",
+		"/assets/app.js":        "",
+		"/":                     "",
+		"/api/set-save-path":    "",
+		"/api/v2x/not-an-api":   "",
 	}
 	for path, want := range cases {
 		if got := gw.browserAuthKey(path); got != want {
