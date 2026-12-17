@@ -126,15 +126,32 @@
         try { window.history.back(); } catch (e) {}
       });
     }
-    msg.textContent = stored
-      ? (ok ? '选择结果已发送，请返回应用页面…' : '授权结果已发送，请返回应用页面…')
-      : '无法发送结果，请返回应用页面后重新选择';
-    setTimeout(function () {
-      try { window.close(); } catch (e) {}
-      setTimeout(function () {
-        if (!window.closed && back) { back.hidden = false; }
-      }, 250);
-    }, 180);
+    if (stored) {
+      var ackKey = 'qbPickAck:' + payload.state;
+      var attempts = 0;
+      var ackTimer = setInterval(function () {
+        attempts++;
+        var acknowledged = false;
+        try {
+          acknowledged = !!localStorage.getItem(ackKey);
+          if (acknowledged) { localStorage.removeItem(ackKey); }
+        } catch (e) {}
+        if (acknowledged) {
+          clearInterval(ackTimer);
+          msg.textContent = ok ? '选择结果已返回应用页面' : '授权结果已返回应用页面';
+          setTimeout(function () {
+            try { window.close(); } catch (e) {}
+          }, 120);
+        } else if (attempts >= 20) {
+          clearInterval(ackTimer);
+          msg.textContent = '结果已发送，请返回 qBittorrent 页面';
+          if (back) { back.hidden = false; }
+        }
+      }, 100);
+    } else {
+      msg.textContent = '无法发送结果，请返回应用页面后重新选择';
+      if (back) { back.hidden = false; }
+    }
   } else {
     setTimeout(function () {
       try { window.close(); } catch (e) {}
