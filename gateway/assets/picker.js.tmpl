@@ -5,14 +5,12 @@
  * 目标：让 VueTorrent 与 qBittorrent 原生 WebUI 里所有「目录 / 文件」输入框
  * 都能一键调用 fnOS 宿主的文件夹选择器，不需要改上游 UI 源码。
  *
- * 两种运行环境（决定用哪条授权通道）：
+ * 三种运行环境（必须使用对应宿主通道）：
  *
- *  1) fnOS 桌面 iframe（VueTorrent 默认）：页面有 Penpal 桥，直接调
- *     sdk.pickUserFile({directory:true})，宿主弹出选择器并同步返回路径。
- *
- *  2) 独立标签页（原生 WebUI 默认、或点「新标签页打开」）：没有 Penpal 对端，
- *     必须走官方路由授权：window.open('/app-auth/pick-user-file?...&redirectUri='),
- *     系统授权完成后跳到回调页，回调页用 window.opener.postMessage 把结果送回。
+ *  1) fnOS 桌面 iframe：继续使用 Penpal bridge 的宿主 pickUserFile。
+ *  2) fnOS Android/iOS 顶层 WebView：使用本地打包的 @trimjs/web-app TrimApp.pickUserFile，
+ *     不走 openAppAuth / 回调页，避免原生选择器选完仍停留在宿主页面。
+ *  3) 普通浏览器：使用 Web 专用 /app-auth 路由与回调页。
  *
  * 选完之后不直接回填，先做一次「授权体检」（见 3.5 节）：
  *  - 调网关 /api/check-dir 真的写一次目录，确认应用进程能写；
@@ -30,7 +28,7 @@
 
   // 启动标记：脚本未执行（没注入 / 被 CSP 拦截 / 旧构建）时连这个都没有。
   // 排查时先看 window.__qbPickLoaded，再看 window.__qbPickError。
-  var PICKER_VERSION = "1.4.4";
+  var PICKER_VERSION = "1.4.5";
   window.__qbPickLoaded = PICKER_VERSION;
 
   if (window.__qbPick) {
@@ -83,10 +81,8 @@
   var ORIGIN = window.location.protocol + "//" + window.location.host;
   var UNDER_GATEWAY = window.location.pathname === PREFIX ||
     window.location.pathname.indexOf(PREFIX + "/") === 0;
-  // 独立标签页（原生 WebUI 默认就是这么打开的）：没有 Penpal 桥，平台的选择器页
-  // 在拿不到 SDK 会话时不会渲染选择器，而是直接按「应用已授权目录」回 success，
-  // 于是点了看起来成功、实际什么都没选。平台也没把 web SDK 暴露到 window 上，
-  // 这里不装作能用：点按钮改成明确提示去桌面窗口选。
+  // 没有移动端 SDK 的普通独立浏览器仍按 Web App Auth 处理；有本地 SDK 时允许顶层
+  // WebView 显示选择按钮，点击后再由 SDK 的 isStandaloneWeb 判断是否真的连上宿主。
   var STANDALONE_WEB = UNDER_GATEWAY && !IS_IFRAME && !HOST_FRAME && !window.__qbTrimApp;
   var DEBUG = /[?&]qbdebug=1(?:&|$)/.test(window.location.search);
 
