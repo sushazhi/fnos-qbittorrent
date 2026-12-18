@@ -659,6 +659,36 @@ console.log('\n[4] 空页面与脱网关页面');
   await tick();
   check('空页面正常加载', !!empty.window.__qbPick && empty.window.__qbPick.version === empty.window.__qbPickLoaded);
 
+  // 顶层飞牛 Android WebView：走官方 TrimApp.pickUserFile，不打开 App Auth 回调页。
+  const mobileCalls = [];
+  const mobile = makeDom(
+    '<!doctype html><html><body><input id="mobile-native" class="pathDirectory"></body></html>',
+    {
+      standalone: true,
+      beforeEval(win) {
+        win.__qbTrimApp = {
+          isStandaloneWeb: false,
+          ready: () => Promise.resolve(),
+          pickUserFile: (opts) => {
+            mobileCalls.push(opts);
+            return Promise.resolve({ code: 0, msg: '', data: ['/vol1/mobile-native'] });
+          },
+        };
+        win.__qbTrimSDKReady = Promise.resolve();
+      },
+    }
+  );
+  await tick();
+  const mobileInput = mobile.window.document.querySelector('#mobile-native');
+  check('飞牛移动端顶层 WebView 显示目录选择按钮', !!buttonOf(mobileInput));
+  clickButton(mobileInput);
+  await tick(120);
+  check('移动端直接调用官方 pickUserFile', mobileCalls.length === 1 &&
+    mobileCalls[0].directory === true && mobileCalls[0].multiple === false, JSON.stringify(mobileCalls));
+  check('移动端原生选择结果回填输入框', mobileInput.value === '/vol1/mobile-native', mobileInput.value);
+  check('移动端不再打开 App Auth 弹窗', mobile.window.__opened.length === 0,
+    JSON.stringify(mobile.window.__opened));
+
   // 独立标签页没有 fnOS 桌面宿主桥，不应伪装成能打开选择器。
   const standalone = makeDom(
     '<!doctype html><html><body><input id="standalone" class="pathDirectory"></body></html>',
