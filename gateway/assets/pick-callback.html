@@ -148,7 +148,7 @@
       try { window.close(); } catch (e) {}
       setTimeout(function () {
         try {
-          if (window.location.href !== returnTo) { window.location.replace(returnTo); }
+          if (!window.closed && window.location.href !== returnTo) { window.location.replace(returnTo); }
         } catch (e) {}
       }, 700);
     }, 80);
