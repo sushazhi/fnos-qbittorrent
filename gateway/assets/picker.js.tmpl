@@ -7,7 +7,7 @@
  *
  * 三种运行环境（必须使用对应宿主通道）：
  *
- *  1) fnOS 桌面 iframe 与 Android/iOS WebView：优先使用本地打包的官方 TrimApp.pickUserFile。
+ *  1) fnOS 桌面 iframe 与 Android/iOS WebView：优先使用 CDN 最新版官方 TrimApp.pickUserFile。
  *     桌面 SDK 握手失败时才回退到既有 Penpal bridge；移动端绝不调用 Web-only App Auth。
  *  2) 普通浏览器：使用 Web 专用 /app-auth 路由与回调页。
  *
@@ -86,7 +86,7 @@
   var ORIGIN = window.location.protocol + "//" + window.location.host;
   var UNDER_GATEWAY = window.location.pathname === PREFIX ||
     window.location.pathname.indexOf(PREFIX + "/") === 0;
-  // 没有移动端 SDK 的普通独立浏览器仍按 Web App Auth 处理；有本地 SDK 时允许顶层
+  // 没有移动端 SDK 的普通独立浏览器仍按 Web App Auth 处理；SDK 加载完成后允许顶层
   // WebView 显示选择按钮，点击后再由 SDK 的 isStandaloneWeb 判断是否真的连上宿主。
   var STANDALONE_WEB = UNDER_GATEWAY && !IS_IFRAME && !HOST_FRAME && !window.__qbTrimApp && !MOBILE_WEBVIEW;
   var DEBUG = /[?&]qbdebug=1(?:&|$)/.test(window.location.search);
@@ -674,13 +674,15 @@
     return String(list[0]);
   }
 
-  // fnOS 桌面 iframe / Android/iOS WebView：官方 SDK 直接调用宿主，不走 Web-only App Auth。
+  // fnOS 桌面 iframe / Android/iOS WebView：官方 SDK 直接调用宿主，不走 Web-only App Auth。SDK 由页面启动时异步从 CDN 加载。
   function pickViaTrimSDK(opts) {
-    var app = window.__qbTrimApp;
-    if (!app || typeof app.pickUserFile !== "function") {
-      return Promise.resolve("__NO_TRIM_HOST__");
-    }
+    // 等待 CDN SDK 完成下载和宿主握手，再读取实例；不能在页面刚注入时
+    // 因为动态 import 尚未完成就误判为「没有宿主」。
     return Promise.resolve(window.__qbTrimSDKReady).then(function () {
+      var app = window.__qbTrimApp;
+      if (!app || typeof app.pickUserFile !== "function") {
+        return "__NO_TRIM_HOST__";
+      }
       // 普通浏览器的 SDK 会明确报告 standalone；只有真实宿主连接才调用原生选择器。
       if (app.isStandaloneWeb === true) { return "__NO_TRIM_HOST__"; }
       return app.pickUserFile(opts).then(function (res) {
@@ -690,7 +692,7 @@
       var msg = (err && err.message) || String(err || "");
       if (/cancel/i.test(msg)) { return null; }
       if (lastPick) { lastPick.reason = "trim-sdk-error"; lastPick.error = msg; }
-      toast("error", "飞牛文件选择器调用失败：" + (msg || "未知错误"));
+      toast("error", "飞牛文件选择器 SDK 加载或调用失败：" + (msg || "未知错误"));
       return null;
     });
   }
@@ -719,7 +721,7 @@
       lastPick.stage = "disabled";
       return Promise.resolve(null);
     }
-    if (window.__qbTrimApp) {
+    if (window.__qbTrimApp || window.__qbTrimSDKReady) {
       return pickViaTrimSDK(request).then(function (path) {
         if (path !== "__NO_TRIM_HOST__") { return path; }
         // 桌面 iframe 上 SDK 未能握手时，保留原 Penpal 通道作为兼容兜底。
