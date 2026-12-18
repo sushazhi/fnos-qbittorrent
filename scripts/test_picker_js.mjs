@@ -772,11 +772,21 @@ console.log('\n[6] 授权回调页');
     const win = dom.window;
     const sent = [];
     let closed = false;
+    const state = new URLSearchParams(query.slice(1)).get('state') || '';
+    if (state) {
+      win.localStorage.setItem('qbPickReturn:' + state, 'http://nas.local/app/qbittorrent/');
+    }
     Object.defineProperty(win, 'opener', {
-      value: withOpener ? { closed: false, postMessage: (m, o) => sent.push({ m, o }) } : null,
+      value: withOpener ? {
+        closed: false,
+        postMessage: (m, o) => {
+          sent.push({ m, o });
+          win.localStorage.setItem('qbPickAck:' + m.state, String(Date.now()));
+        }
+      } : null,
       configurable: true,
     });
-    win.close = () => { closed = true; };
+    win.close = () => { closed = true; win.closed = true; };
     win.eval(script);
     return { win, sent, isClosed: () => closed };
   }
@@ -788,8 +798,9 @@ console.log('\n[6] 授权回调页');
     JSON.stringify(ok.sent[0] && ok.sent[0].m.paths));
   check('postMessage 用同源 origin', !!ok.sent[0] && ok.sent[0].o === 'http://nas.local',
     ok.sent[0] && ok.sent[0].o);
-  await new Promise((r) => setTimeout(r, 120));
-  check('成功后自动关窗', ok.isClosed());
+  check('有 opener 时也持久化结果兜底', !!ok.win.localStorage.getItem('qbPickResult:abc'));
+  await new Promise((r) => setTimeout(r, 240));
+  check('收到 opener ACK 后自动关窗', ok.isClosed());
 
   const cancelled = run('?status=cancel&state=x1');
   check('取消状态原样带回', !!cancelled.sent[0] && cancelled.sent[0].m.status === 'cancel' &&
@@ -807,9 +818,11 @@ console.log('\n[6] 授权回调页');
   check('无 opener 时写入同源共享结果', !!noOpener.win.localStorage.getItem('qbPickResult:x4'));
   check('无 opener 时不再依赖 sessionStorage', !noOpener.win.sessionStorage.getItem('qbPickLastResult'));
   check('无 opener 时显示返回应用入口', !noOpener.win.document.getElementById('qb-back').hidden);
+  check('保存原页面地址供回调页退出使用', !!noOpener.win.localStorage.getItem('qbPickReturn:x4'));
   noOpener.win.localStorage.setItem('qbPickAck:x4', String(Date.now()));
   await new Promise((resolve) => setTimeout(resolve, 260));
   check('收到原页面 ACK 后关闭回调页', noOpener.isClosed());
+  check('ACK 消费后清理回调结果', !noOpener.win.localStorage.getItem('qbPickResult:x4'));
 }
 
 // ---------------------------------------------------------------------------
