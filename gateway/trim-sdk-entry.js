@@ -2,7 +2,7 @@
 import { TrimApp } from "@trimjs/web-app";
 (function () {
   "use strict";
-  if (typeof window === "undefined" || window.self !== window.top) return;
+  if (typeof window === "undefined") return;
   try {
     var app = new TrimApp();
     window.__qbTrimApp = app;
