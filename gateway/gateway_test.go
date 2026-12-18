@@ -330,6 +330,32 @@ func TestRewriteHTMLNativeUI(t *testing.T) {
 	}
 }
 
+// TestBootOverlayWaitsForAutoLogin 固定免登录首屏不闪登录框的关键行为：
+//   - 遮罩层首帧即可见（opacity:1），否则 VueTorrent 渲染登录页的那一瞬间会漏出来；
+//   - 揭开时机按 VueTorrent 的 API 鉴权结果判断，认证成功后还要等登录页被主界面
+//     替换掉才揭开；不能退回「#app 一有子节点就揭开」，那正是登录框一闪而过的来源。
+func TestBootOverlayWaitsForAutoLogin(t *testing.T) {
+	gw := newTestGW(t, "http://127.0.0.1:1", "")
+	src := []byte(`<!doctype html><html><head><title>VueTorrent</title></head>` +
+		`<body><div id="app"></div></body></html>`)
+	out := string(gw.rewriteHTML(src))
+
+	for _, want := range []string{
+		`id="qb-boot"`,
+		`opacity:1;transition:opacity`,
+		`api\/v2\/`,
+		`qb-auth-state`,
+		`loginVisible`,
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("boot overlay missing %q", want)
+		}
+	}
+	if strings.Contains(out, `opacity:0;transition:opacity`) {
+		t.Error("boot overlay must be visible on first paint to cover the transient login page")
+	}
+}
+
 // TestInjectScriptNewTabFallback 锁住原生界面被 iframe 嵌住时的兜底入口：
 // 浏览器会拦截没有用户手势的 window.open，自动跳转失败时必须留下可点的按钮。
 func TestInjectScriptNewTabFallback(t *testing.T) {
