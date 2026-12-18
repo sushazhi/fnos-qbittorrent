@@ -153,6 +153,7 @@ jobs:
       - name: Run local regression tests
         run: |
           set -e
+          python3 -m py_compile build.py
           # MCP 服务的协议/加固用例已迁到 Go 单测（gateway/cmd/mcp），
           # 这里只剩 shell/cmd 层的 Python 回归。
           TESTS="
