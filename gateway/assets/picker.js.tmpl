@@ -28,7 +28,7 @@
 
   // 启动标记：脚本未执行（没注入 / 被 CSP 拦截 / 旧构建）时连这个都没有。
   // 排查时先看 window.__qbPickLoaded，再看 window.__qbPickError。
-  var PICKER_VERSION = "1.4.5";
+  var PICKER_VERSION = "1.4.6";
   window.__qbPickLoaded = PICKER_VERSION;
 
   if (window.__qbPick) {
@@ -65,6 +65,12 @@
   var SIDEBAR_GROUPS = ["myFiles", "otherShare", "external", "remote", "favorites", "team"];
 
   var IS_IFRAME = window.self !== window.top;
+  var USER_AGENT = (window.navigator && window.navigator.userAgent) || "";
+  var MOBILE_WEBVIEW = !IS_IFRAME && (
+    /;\\s*wv\\)/i.test(USER_AGENT) || /\\bwv\\b/i.test(USER_AGENT) ||
+    /fnos|feiniu/i.test(USER_AGENT) || !!window.flutter_inappwebview ||
+    !!(window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.flutter_inappwebview)
+  );
   // 只有「直接挂在 fnOS 桌面里的应用页面」才有 Penpal 桥：
   //  - 应用自己的对话框 iframe（原生 WebUI 的添加种子/选项等）父页面仍是应用页面，
   //    桥连不上，必须直接走授权路由；
@@ -83,7 +89,7 @@
     window.location.pathname.indexOf(PREFIX + "/") === 0;
   // 没有移动端 SDK 的普通独立浏览器仍按 Web App Auth 处理；有本地 SDK 时允许顶层
   // WebView 显示选择按钮，点击后再由 SDK 的 isStandaloneWeb 判断是否真的连上宿主。
-  var STANDALONE_WEB = UNDER_GATEWAY && !IS_IFRAME && !HOST_FRAME && !window.__qbTrimApp;
+  var STANDALONE_WEB = UNDER_GATEWAY && !IS_IFRAME && !HOST_FRAME && !window.__qbTrimApp && !MOBILE_WEBVIEW;
   var DEBUG = /[?&]qbdebug=1(?:&|$)/.test(window.location.search);
 
   var HOST_READY_WAIT = 4000;      // 等 Penpal 桥就绪的上限
@@ -670,14 +676,14 @@
   }
 
   // fnOS Android/iOS WebView 顶层页面：官方 SDK 直接调用宿主，不走仅 Web 可用的 App Auth 路由。
-  function pickViaMobileSDK(opts) {
+  function pickViaTrimSDK(opts) {
     var app = window.__qbTrimApp;
     if (!app || typeof app.pickUserFile !== "function") {
-      return Promise.resolve("__NO_MOBILE_SDK__");
+      return Promise.resolve("__NO_TRIM_HOST__");
     }
     return Promise.resolve(window.__qbTrimSDKReady).then(function () {
       // 普通浏览器的 SDK 会明确报告 standalone；只有真实宿主连接才调用原生选择器。
-      if (app.isStandaloneWeb === true) { return "__NO_MOBILE_SDK__"; }
+      if (app.isStandaloneWeb === true) { return "__NO_TRIM_HOST__"; }
       return app.pickUserFile(opts).then(function (res) {
         return normalizeHostResult(res);
       });
@@ -714,15 +720,34 @@
       lastPick.stage = "disabled";
       return Promise.resolve(null);
     }
-    if (!IS_IFRAME && window.__qbTrimApp) {
-      return pickViaMobileSDK(request).then(function (path) {
-        if (path === "__NO_MOBILE_SDK__") {
-          lastPick.channel = "auth";
-          lastPick.reason = "standalone-browser";
-          return pickViaAuth(request);
+    if (window.__qbTrimApp) {
+      return pickViaTrimSDK(request).then(function (path) {
+        if (path !== "__NO_TRIM_HOST__") { return path; }
+        // 桌面 iframe 上 SDK 未能握手时，保留原 Penpal 通道作为兼容兜底。
+        if (HOST_FRAME) {
+          lastPick.channel = "host";
+          lastPick.reason = "trim-sdk-no-host";
+          return probeHost().then(function (ok) {
+            if (!ok || !hostProbe.ok) { return null; }
+            return pickViaHost(request);
+          });
         }
-        return path;
+        // fnOS 移动端不能调用 Web-only App Auth；宿主未连接时明确提示，避免跳到
+        // 原生选择器/回调页后卡住。普通浏览器仍可使用 Web App Auth。
+        if (MOBILE_WEBVIEW) {
+          lastPick.reason = "mobile-host-unavailable";
+          toast("error", "未连接到飞牛客户端文件选择器，请从飞牛 App 内重新打开或更新客户端");
+          return null;
+        }
+        lastPick.channel = "auth";
+        lastPick.reason = "standalone-browser";
+        return pickViaAuth(request);
       }).then(finishPick);
+    }
+    if (!IS_IFRAME && MOBILE_WEBVIEW) {
+      lastPick.reason = "mobile-sdk-unavailable";
+      toast("error", "飞牛移动端文件选择器 SDK 未加载，请更新应用后重试");
+      return Promise.resolve(null).then(finishPick);
     }
     if (HOST_FRAME) {
       return probeHost().then(function (ok) {
