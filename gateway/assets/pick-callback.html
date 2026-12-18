@@ -22,7 +22,6 @@
     background: rgba(10, 132, 255, .12); color: #0a84ff; font-size: 22px;
   }
   #qb-msg { font-size: 15px; font-weight: 600; margin-bottom: 8px; }
-  #qb-back { margin-top: 14px; padding: 8px 14px; border: 0; border-radius: 8px; background: #0a84ff; color: #fff; font: inherit; }
   .hint { color: #6b7280; font-size: 12px; }
   @media (prefers-color-scheme: dark) {
     body { background: #16181d; color: #eceef3; }
@@ -35,8 +34,7 @@
 <div class="card">
   <div class="icon">✓</div>
   <div id="qb-msg">正在返回选择结果…</div>
-  <div class="hint" id="qb-hint" hidden>结果已发送；如页面没有自动切换，请返回 qBittorrent 页面。</div>
-  <button id="qb-back" type="button" hidden>返回 qBittorrent</button>
+  <div class="hint" id="qb-hint" hidden>请回到 qBittorrent 页面手动重新选择。</div>
 </div>
 <script>
 /*
@@ -45,9 +43,8 @@
  * 系统授权完成后会把 status / error / method / appName / state / path(JSON) 拼在
  * redirectUri 上；本页只做三件事：
  *   1. 解析 query（不信任内容，全部按字符串/数组过滤）；
- *   2. 优先用 opener.postMessage；没有 opener 时写入同源 localStorage，
- *      由仍在后台的应用页通过 storage 事件接收；
- *   3. 尝试关闭回调页，并提供显式返回入口。
+ *   2. 同源校验后 window.opener.postMessage 回原页面（原页面按 state 匹配请求）；
+ *   3. 关闭自身。
  * 本页不渲染用户输入，也不加载任何外部资源，CSP 由网关下发为 default-src 'none'。
  */
 (function () {
@@ -98,85 +95,6 @@
     msg.textContent = '授权未完成，正在返回…';
   }
 
-  var RESULT_PREFIX = 'qbPickResult:';
-  var ACK_PREFIX = 'qbPickAck:';
-  var RETURN_PREFIX = 'qbPickReturn:';
-  var resultKey = payload.state ? RESULT_PREFIX + payload.state : '';
-  var ackKey = payload.state ? ACK_PREFIX + payload.state : '';
-  var returnKey = payload.state ? RETURN_PREFIX + payload.state : '';
-  var returnTo = '';
-  var callbackPath = window.location.pathname;
-  var appPrefix = callbackPath.replace(/\/__qb-pick-callback\.html$/, '');
-
-  // Only return to the same app origin and its own gateway prefix.
-  try {
-    var savedReturn = returnKey ? localStorage.getItem(returnKey) : '';
-    if (savedReturn) {
-      var candidate = new URL(savedReturn, window.location.origin);
-      if (candidate.origin === window.location.origin &&
-          (candidate.pathname === appPrefix || candidate.pathname.indexOf(appPrefix + '/') === 0)) {
-        returnTo = candidate.href;
-      }
-    }
-  } catch (e) {}
-
-  var hint = document.getElementById('qb-hint');
-  var back = document.getElementById('qb-back');
-  function returnToApp() {
-    if (!returnTo) {
-      try { window.history.back(); } catch (e) {}
-      return;
-    }
-    // 飞牛 Android WebView 中授权页/回调页可能复用当前 WebView，window.opener
-    // 为空且 window.close() 无效。优先 history.back()，让原应用页面从 BFCache
-    // 恢复，保留 pending Promise、Vue 组件实例和当前输入框；不能一上来 replace，
-    // 否则重载会销毁内存中的回填目标。
-    try { window.history.back(); } catch (e) {}
-    // 若当前 WebView 没有可回退的应用页面（例如系统另开了独立 WebView），
-    // 再回到已校验的原始 URL。短延时给 history.back() 足够时间完成。
-    setTimeout(function () {
-      try {
-        var path = window.location.pathname;
-        var atApp = window.location.origin === new URL(returnTo).origin &&
-          (path === appPrefix || path.indexOf(appPrefix + '/') === 0) &&
-          path.indexOf('/__qb-pick-callback.html') < 0;
-        if (!atApp && window.location.href !== returnTo) {
-          window.location.replace(returnTo);
-        }
-      } catch (e) {
-        try { window.location.replace(returnTo); } catch (ignored) {}
-      }
-    }, 650);
-  }
-
-  function showReturnAction() {
-    if (hint) { hint.hidden = false; }
-    if (back) {
-      back.hidden = false;
-      back.addEventListener('click', returnToApp);
-    }
-  }
-
-  function leaveCallbackPage() {
-    showReturnAction();
-    if (!returnTo) {
-      msg.textContent = '结果已发送，请返回 qBittorrent 页面';
-      return;
-    }
-    msg.textContent = ok ? '已发送选择结果，正在返回 qBittorrent…' : '已发送授权结果，正在返回 qBittorrent…';
-    returnToApp();
-  }
-
-  // 先持久化结果，再通知 opener。即使 postMessage 没有被宿主处理，
-  // 原页面也能通过 storage 事件取回；state 不匹配的结果会被忽略。
-  var stored = false;
-  try {
-    if (resultKey) {
-      localStorage.setItem(resultKey, JSON.stringify(payload));
-      stored = true;
-    }
-  } catch (e) {}
-
   var delivered = false;
   try {
     var opener = window.opener;
@@ -186,16 +104,20 @@
     }
   } catch (e) {}
 
-  showReturnAction();
-  if (!delivered && !stored) {
-    msg.textContent = '无法发送结果，请返回应用页面后重新选择';
-    return;
+  if (!delivered) {
+    // 没有 opener（被 noopener、移动端或用户手动打开）：结果没法自动回填，
+    // 至少把路径暂存下来，并给用户明确的下一步提示。
+    try {
+      sessionStorage.setItem('qbPickLastResult', JSON.stringify(payload));
+    } catch (e) {}
+    var hint = document.getElementById('qb-hint');
+    if (hint) { hint.hidden = false; }
+    msg.textContent = ok ? '已选择目录（未检测到应用窗口）' : '授权未完成';
+  } else {
+    setTimeout(function () {
+      try { window.close(); } catch (e) {}
+    }, 80);
   }
-
-  // 不等待 ACK：Android WebView 切到后台后可能节流 interval，导致页面一直停在
-  // 「已选择，正在返回」。先写入结果并发送 postMessage，再尽快回退到原应用页。
-  // 原页面通过 storage 事件或 pageshow 读取结果；ACK 仅用于诊断/清理，不阻塞返回。
-  setTimeout(leaveCallbackPage, 180);
 })();
 </script>
 </body>
