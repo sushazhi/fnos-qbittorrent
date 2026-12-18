@@ -462,8 +462,6 @@
         return;
       }
       var win = null;
-      // Preserve the exact app URL so the callback can leave this page even when close() is unsupported.
-
       try {
         win = window.open(url, "qbPickAuth", "width=780,height=660,menubar=no,toolbar=no,status=no");
       } catch (e) {
@@ -493,7 +491,6 @@
         if (timer) { clearTimeout(timer); timer = null; }
         if (poll) { clearInterval(poll); poll = null; }
         delete pending[state];
-
         if (activeAuth && activeAuth.state === state) { activeAuth = null; }
       }
       pending[state] = {
