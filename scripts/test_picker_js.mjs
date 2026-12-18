@@ -691,7 +691,7 @@ console.log('\n[5] iframe Penpal 桥直调与回退');
         // 故意不提供 getPlatformConfig：探测必须靠方法表判断（老宿主可能没这个方法）
         pickUserFile(opts) {
           win.__hostOpts = opts;
-          return Promise.resolve({ code: 0, msg: '', data: ['/vol1/1000/host-dir'] });
+          return Promise.resolve({ code: 0, msg: '', data: { paths: ['/vol1/1000/host-dir'] } });
         },
       };
     },
