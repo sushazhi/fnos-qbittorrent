@@ -676,11 +676,11 @@ def build_trim_sdk_bundle():
         log("  ERROR: 构建移动端文件选择器需要 Node.js/npm（用于打包 @trimjs/web-app@0.7.0）", "red")
         sys.exit(1)
     log("  正在打包 fnOS Web App SDK（@trimjs/web-app@0.7.0）...", "cyan")
-    install = subprocess.run(
-        [npm, "install", "--prefix", GO_GATEWAY_SRC, "--no-save", "--package-lock=false",
-         "@trimjs/web-app@0.7.0", "esbuild"],
-        cwd=PROJECT_DIR, capture_output=True, text=True,
-    )
+    npm_cmd = [npm, "install", "--prefix", GO_GATEWAY_SRC, "--no-save", "--package-lock=false",
+                "@trimjs/web-app@0.7.0", "esbuild"]
+    if os.name == "nt":
+        npm_cmd = ["cmd", "/c"] + npm_cmd
+    install = subprocess.run(npm_cmd, cwd=PROJECT_DIR, capture_output=True, text=True)
     if install.returncode != 0:
         log("  ERROR: 安装 fnOS SDK 构建依赖失败：", "red")
         log((install.stdout or "")[-3000:], "red")
