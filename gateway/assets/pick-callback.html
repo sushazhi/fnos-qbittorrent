@@ -98,6 +98,72 @@
     msg.textContent = '授权未完成，正在返回…';
   }
 
+  var RESULT_PREFIX = 'qbPickResult:';
+  var ACK_PREFIX = 'qbPickAck:';
+  var RETURN_PREFIX = 'qbPickReturn:';
+  var resultKey = payload.state ? RESULT_PREFIX + payload.state : '';
+  var ackKey = payload.state ? ACK_PREFIX + payload.state : '';
+  var returnKey = payload.state ? RETURN_PREFIX + payload.state : '';
+  var returnTo = '';
+  var callbackPath = window.location.pathname;
+  var appPrefix = callbackPath.replace(/\\/__qb-pick-callback\\.html$/, '');
+
+  // Only return to the same app origin and its own gateway prefix.
+  try {
+    var savedReturn = returnKey ? localStorage.getItem(returnKey) : '';
+    if (savedReturn) {
+      var candidate = new URL(savedReturn, window.location.origin);
+      if (candidate.origin === window.location.origin &&
+          (candidate.pathname === appPrefix || candidate.pathname.indexOf(appPrefix + '/') === 0)) {
+        returnTo = candidate.href;
+      }
+    }
+  } catch (e) {}
+
+  var hint = document.getElementById('qb-hint');
+  var back = document.getElementById('qb-back');
+  function showReturnAction() {
+    if (hint) { hint.hidden = false; }
+    if (back) {
+      back.hidden = false;
+      back.addEventListener('click', function () {
+        if (returnTo) {
+          try { window.location.replace(returnTo); return; } catch (e) {}
+        }
+        try { window.history.back(); } catch (e) {}
+      });
+    }
+  }
+
+  function leaveCallbackPage() {
+    showReturnAction();
+    if (!returnTo) {
+      msg.textContent = '结果已发送，请返回 qBittorrent 页面';
+      return;
+    }
+    msg.textContent = ok ? '选择结果已返回，正在切回 qBittorrent…' : '授权结果已返回，正在切回 qBittorrent…';
+    // window.close() 在部分 Android WebView 中会被静默忽略。
+    // 先尝试关闭；若 WebView 不允许关闭，随后导航回启动授权的原页面。
+    setTimeout(function () {
+      try { window.close(); } catch (e) {}
+      setTimeout(function () {
+        try {
+          if (window.location.href !== returnTo) { window.location.replace(returnTo); }
+        } catch (e) {}
+      }, 700);
+    }, 80);
+  }
+
+  // 先持久化结果，再通知 opener。即使 postMessage 没有被宿主处理，
+  // 原页面也能通过 storage 事件取回；state 不匹配的结果会被忽略。
+  var stored = false;
+  try {
+    if (resultKey) {
+      localStorage.setItem(resultKey, JSON.stringify(payload));
+      stored = true;
+    }
+  } catch (e) {}
+
   var delivered = false;
   try {
     var opener = window.opener;
@@ -107,56 +173,33 @@
     }
   } catch (e) {}
 
-  if (!delivered) {
-    // opener 在移动端 WebView 中可能为空，但原应用页通常仍在后台。
-    // localStorage 在同源标签/窗口间共享，storage 事件可把结果送回原页面。
-    var stored = false;
-    try {
-      if (payload.state) {
-        localStorage.setItem('qbPickResult:' + payload.state, JSON.stringify(payload));
-        stored = true;
-      }
-    } catch (e) {}
-    var hint = document.getElementById('qb-hint');
-    var back = document.getElementById('qb-back');
-    if (hint) { hint.hidden = false; }
-    if (back) {
-      back.hidden = false;
-      back.addEventListener('click', function () {
-        try { window.history.back(); } catch (e) {}
-      });
-    }
-    if (stored) {
-      var ackKey = 'qbPickAck:' + payload.state;
-      var attempts = 0;
-      var ackTimer = setInterval(function () {
-        attempts++;
-        var acknowledged = false;
-        try {
-          acknowledged = !!localStorage.getItem(ackKey);
-          if (acknowledged) { localStorage.removeItem(ackKey); }
-        } catch (e) {}
-        if (acknowledged) {
-          clearInterval(ackTimer);
-          msg.textContent = ok ? '选择结果已返回应用页面' : '授权结果已返回应用页面';
-          setTimeout(function () {
-            try { window.close(); } catch (e) {}
-          }, 120);
-        } else if (attempts >= 20) {
-          clearInterval(ackTimer);
-          msg.textContent = '结果已发送，请返回 qBittorrent 页面';
-          if (back) { back.hidden = false; }
-        }
-      }, 100);
-    } else {
-      msg.textContent = '无法发送结果，请返回应用页面后重新选择';
-      if (back) { back.hidden = false; }
-    }
-  } else {
-    setTimeout(function () {
-      try { window.close(); } catch (e) {}
-    }, 80);
+  showReturnAction();
+  if (!delivered && !stored) {
+    msg.textContent = '无法发送结果，请返回应用页面后重新选择';
+    return;
   }
+
+  // 只有原页面写入 ACK 才算真正收到。无论 ACK 是否到达，最多等待 2 秒，
+  // 然后离开回调页；不再把 window.close() 当成唯一返回方式。
+  var attempts = 0;
+  var ackTimer = setInterval(function () {
+    attempts++;
+    var acknowledged = false;
+    try {
+      acknowledged = !!(ackKey && localStorage.getItem(ackKey));
+      if (acknowledged) { localStorage.removeItem(ackKey); }
+    } catch (e) {}
+    if (acknowledged) {
+      clearInterval(ackTimer);
+      if (resultKey) {
+        try { localStorage.removeItem(resultKey); } catch (e) {}
+      }
+      leaveCallbackPage();
+    } else if (attempts >= 20) {
+      clearInterval(ackTimer);
+      leaveCallbackPage();
+    }
+  }, 100);
 })();
 </script>
 </body>
