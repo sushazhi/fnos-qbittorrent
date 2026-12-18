@@ -680,7 +680,7 @@ def build_go_binaries(arch, build_dir):
     if not os.path.isdir(GO_GATEWAY_SRC):
         log(f"  ERROR: 找不到 Go 源码目录: {GO_GATEWAY_SRC}", "red")
         sys.exit(1)
-    build_trim_sdk_bundle()
+
     goarch = "arm64" if arch == "arm64" else "amd64"
     env = dict(os.environ)
     env.update({"CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": goarch, "GOFLAGS": "-trimpath"})
