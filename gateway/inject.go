@@ -88,9 +88,9 @@ func (gw *Gateway) injectScript() []byte {
 	out := make([]byte, 0, len(compatScript)+len(rendered)+len(pickerScript))
 	out = append(out, compatScript...)
 	out = append(out, rendered...)
-	if trimSDKBundle != "" {
+	if trimSDKLoader != "" {
 		out = append(out, "<script>"...)
-		out = append(out, trimSDKBundle...)
+		out = append(out, trimSDKLoader...)
 		out = append(out, "</script>"...)
 	}
 	out = append(out, pickerScript...)
