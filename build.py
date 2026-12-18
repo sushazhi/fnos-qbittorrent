@@ -665,6 +665,42 @@ def check_qbt_contract_keys(nox_path):
     log("    后果是「设置保存成功但不生效」；请确认新键名后更新 gateway/api.go 的别名表。", "yellow")
 
 
+def build_trim_sdk_bundle():
+    """把官方 fnOS Web App SDK 固定版本打包进 Go embed 资源，运行时不依赖 CDN。"""
+    bundle = os.path.join(GO_GATEWAY_SRC, "assets", "trim-sdk.bundle.js")
+    # 发布工作流可能已经生成；本地 build.py 只在占位文件/缺失时重新构建。
+    if os.path.isfile(bundle) and os.path.getsize(bundle) > 10 * 1024:
+        return
+    npm = shutil.which("npm")
+    if not npm:
+        log("  ERROR: 构建移动端文件选择器需要 Node.js/npm（用于打包 @trimjs/web-app@0.7.0）", "red")
+        sys.exit(1)
+    log("  正在打包 fnOS Web App SDK（@trimjs/web-app@0.7.0）...", "cyan")
+    install = subprocess.run(
+        [npm, "install", "--prefix", GO_GATEWAY_SRC, "--no-save", "--package-lock=false",
+         "@trimjs/web-app@0.7.0", "esbuild"],
+        cwd=PROJECT_DIR, capture_output=True, text=True,
+    )
+    if install.returncode != 0:
+        log("  ERROR: 安装 fnOS SDK 构建依赖失败：", "red")
+        log((install.stdout or "")[-3000:], "red")
+        log((install.stderr or "")[-3000:], "red")
+        sys.exit(1)
+    esbuild = os.path.join(GO_GATEWAY_SRC, "node_modules", ".bin",
+                           "esbuild.cmd" if os.name == "nt" else "esbuild")
+    proc = subprocess.run(
+        [esbuild, "trim-sdk-entry.js", "--bundle", "--platform=browser",
+         "--format=iife", "--target=es2017", "--outfile=assets/trim-sdk.bundle.js"],
+        cwd=GO_GATEWAY_SRC, capture_output=True, text=True,
+    )
+    if proc.returncode != 0 or not os.path.isfile(bundle) or os.path.getsize(bundle) <= 10 * 1024:
+        log("  ERROR: fnOS SDK bundle 构建失败：", "red")
+        log((proc.stdout or "")[-3000:], "red")
+        log((proc.stderr or "")[-3000:], "red")
+        sys.exit(1)
+    log(f"  fnOS SDK bundle 就绪 ({os.path.getsize(bundle) // 1024} KB)", "green")
+
+
 def build_go_binaries(arch, build_dir):
     """为 fpk 交叉编译两个 Go 二进制（网关代理 + MCP 服务）。
 
@@ -680,6 +716,7 @@ def build_go_binaries(arch, build_dir):
     if not os.path.isdir(GO_GATEWAY_SRC):
         log(f"  ERROR: 找不到 Go 源码目录: {GO_GATEWAY_SRC}", "red")
         sys.exit(1)
+    build_trim_sdk_bundle()
     goarch = "arm64" if arch == "arm64" else "amd64"
     env = dict(os.environ)
     env.update({"CGO_ENABLED": "0", "GOOS": "linux", "GOARCH": goarch, "GOFLAGS": "-trimpath"})
