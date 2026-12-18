@@ -5,12 +5,16 @@
  * 目标：让 VueTorrent 与 qBittorrent 原生 WebUI 里所有「目录 / 文件」输入框
  * 都能一键调用 fnOS 宿主的文件夹选择器，不需要改上游 UI 源码。
  *
- * 两种运行环境（决定用哪条授权通道）：
+ * 三种运行环境（决定用哪条通道）：
  *
  *  1) fnOS 桌面 iframe（VueTorrent 默认）：页面有 Penpal 桥，直接调
  *     sdk.pickUserFile({directory:true})，宿主弹出选择器并同步返回路径。
  *
- *  2) 独立标签页（原生 WebUI 默认、或点「新标签页打开」）：没有 Penpal 对端，
+ *  2) fnOS 手机 / 平板 App 的 WebView：宿主通过 flutter_inappwebview 注入
+ *     callHandler 桥。按 @trimjs/web-app 的移动端协议直调
+ *     callHandler("pickUserFile", JSON.stringify(params))，不走 Web 授权页。
+ *
+ *  3) 独立标签页（原生 WebUI 默认、或点「新标签页打开」）：没有 Penpal 对端，
  *     必须走官方路由授权：window.open('/app-auth/pick-user-file?...&redirectUri='),
  *     系统授权完成后跳到回调页，回调页用 window.opener.postMessage 把结果送回。
  *
@@ -30,7 +34,7 @@
 
   // 启动标记：脚本未执行（没注入 / 被 CSP 拦截 / 旧构建）时连这个都没有。
   // 排查时先看 window.__qbPickLoaded，再看 window.__qbPickError。
-  var PICKER_VERSION = "1.4.3";
+  var PICKER_VERSION = "1.4.4";
   window.__qbPickLoaded = PICKER_VERSION;
 
   if (window.__qbPick) {
@@ -83,15 +87,28 @@
   var ORIGIN = window.location.protocol + "//" + window.location.host;
   var UNDER_GATEWAY = window.location.pathname === PREFIX ||
     window.location.pathname.indexOf(PREFIX + "/") === 0;
+
+  // fnOS 手机 / 平板 App 的 WebView：UA 带 FNAppType / FNAppVer / FNOS 标记，
+  // 宿主另外注入 window.flutter_inappwebview。判定口径与 @trimjs/web-app 一致。
+  // 桌面宿主 iframe（HOST_FRAME）优先走 Penpal，不会被 UA 误判成移动端。
+  var USER_AGENT = (function () {
+    try { return String(window.navigator.userAgent || ""); } catch (e) { return ""; }
+  })();
+  var MOBILE_UA = /(?:^|[^A-Za-z])(?:FNAppType|FNAppVer|FNOS)\//i.test(USER_AGENT);
+  var IS_IOS_WEBVIEW = /(iPad|iPhone|iPod|Macintosh|Mac OS X)/i.test(USER_AGENT);
+  var MOBILE_HOST = !HOST_FRAME && (MOBILE_UA || hasFlutterBridge());
+
   // 独立标签页（原生 WebUI 默认就是这么打开的）：没有 Penpal 桥，平台的选择器页
   // 在拿不到 SDK 会话时不会渲染选择器，而是直接按「应用已授权目录」回 success，
   // 于是点了看起来成功、实际什么都没选。平台也没把 web SDK 暴露到 window 上，
   // 这里不装作能用：点按钮改成明确提示去桌面窗口选。
-  var STANDALONE_WEB = UNDER_GATEWAY && !IS_IFRAME && !HOST_FRAME;
+  // 移动端 WebView 有 flutter_inappwebview 桥，不能按独立浏览器处理。
+  var STANDALONE_WEB = UNDER_GATEWAY && !IS_IFRAME && !HOST_FRAME && !MOBILE_HOST;
   var DEBUG = /[?&]qbdebug=1(?:&|$)/.test(window.location.search);
 
   var HOST_READY_WAIT = 4000;      // 等 Penpal 桥就绪的上限
   var HOST_PROBE_WAIT = 2500;      // 探测宿主是否真的响应（决定走直调还是授权路由）
+  var MOBILE_BRIDGE_WAIT = 4000;   // 等 flutter_inappwebview 桥就绪的上限
   var PICK_TIMEOUT = 10 * 60 * 1000; // 一次选择最多等 10 分钟（翻目录可能很久）
   var PROBE_TIMEOUT = 3000;        // /api/check-dir 写探针超时
   var AUTHORIZE_TIMEOUT = 3 * 60 * 1000; // 补授权最多等 3 分钟
@@ -529,6 +546,146 @@
     return openAuthFlow("pickUserFile", opts, "pick", PICK_TIMEOUT);
   }
 
+  /* ---- fnOS 手机 / 平板 App（flutter_inappwebview）通道 ----
+   * 与 @trimjs/web-app 的移动端实现保持同一套协议（SeedArk 用的就是它）：
+   *   window.flutter_inappwebview.callHandler(method, JSON.stringify(params))
+   * 回包是两层 JSON：外层 { reqId, method, result: "<JSON>" }，
+   * result 解析后才是 AppBridgeResponse（{ code, msg, data }）。
+   * 移动端 WebView 里不能走 /app-auth 的 window.open 流程。
+   */
+  function hasFlutterBridge() {
+    try {
+      if (window.flutter_inappwebview &&
+          typeof window.flutter_inappwebview.callHandler === "function") { return true; }
+      if (window.webkit && window.webkit.messageHandlers &&
+          window.webkit.messageHandlers.flutter_inappwebview) { return true; }
+    } catch (e) {}
+    return false;
+  }
+
+  var mobileBridgePromise = null;
+
+  function mobileBridge() {
+    if (mobileBridgePromise) { return mobileBridgePromise; }
+    mobileBridgePromise = new Promise(function (resolve) {
+      var settled = false;
+      var timer = null;
+      function finish(webview) {
+        if (settled) { return; }
+        settled = true;
+        if (timer) { clearTimeout(timer); timer = null; }
+        try { window.removeEventListener("flutterInAppWebViewPlatformReady", onReady); } catch (e) {}
+        var ok = !!(webview && typeof webview.callHandler === "function");
+        // 没连上不缓存失败结果，下次点击还能重新等桥就绪
+        if (!ok) { mobileBridgePromise = null; }
+        resolve(ok ? webview : null);
+      }
+      function onReady() { finish(window.flutter_inappwebview); }
+      var fw = window.flutter_inappwebview;
+      // iOS WKWebView 的桥对象同步可用；Android 要等 _platformReady 或就绪事件
+      if (fw && typeof fw.callHandler === "function" && (IS_IOS_WEBVIEW || fw._platformReady)) {
+        finish(fw);
+        return;
+      }
+      try { window.addEventListener("flutterInAppWebViewPlatformReady", onReady); } catch (e) {}
+      timer = setTimeout(function () { finish(window.flutter_inappwebview); }, MOBILE_BRIDGE_WAIT);
+    });
+    return mobileBridgePromise;
+  }
+
+  function parseMobileBridgeResult(raw) {
+    if (raw === null || raw === undefined || raw === "") { return null; }
+    var value = raw;
+    // 正常是两层：外层桥信封 { reqId, method, result } → result 里的 JSON 字符串。
+    // 个别宿主版本会直接回一层 JSON 字符串，循环剥到真正的对象为止。
+    for (var depth = 0; depth < 4; depth++) {
+      if (typeof value === "string") {
+        var text = value;
+        if (!/^\s*[\[{]/.test(text)) { return null; }
+        try { value = JSON.parse(text); } catch (e) { return null; }
+        continue;
+      }
+      if (value && typeof value === "object" &&
+          Object.prototype.toString.call(value) !== "[object Array]" &&
+          Object.prototype.hasOwnProperty.call(value, "result")) {
+        value = value.result;
+        continue;
+      }
+      break;
+    }
+    if (value === null || value === undefined) { return null; }
+    return value;
+  }
+
+  function mobileCall(method, jsonArg) {
+    return mobileBridge().then(function (webview) {
+      if (!webview) { return { available: false, value: null }; }
+      return Promise.resolve(webview.callHandler(method, jsonArg)).then(function (raw) {
+        return { available: true, value: parseMobileBridgeResult(raw) };
+      }, function (err) {
+        return { available: true, error: err };
+      });
+    });
+  }
+
+  function isCancelText(text) {
+    return /cancel|cancelled|canceled|取消/i.test(String(text || ""));
+  }
+
+  function pickViaMobile(request) {
+    lastPick.channel = "mobile";
+    return mobileCall("pickUserFile", JSON.stringify(request)).then(function (out) {
+      if (!out.available) {
+        // 桥没就绪：不能回退 Web 授权页（移动 WebView 里打不开）
+        lastPick.reason = "mobile-bridge-unavailable";
+        toast("error", "系统文件选择器不可用，请在飞牛 App 中重新打开本页面后再试");
+        return null;
+      }
+      if (out.error) {
+        var msg = String((out.error && out.error.message) || out.error || "");
+        if (isCancelText(msg)) { return null; }
+        lastPick.reason = "mobile-error";
+        lastPick.error = msg;
+        toast("error", "打开文件选择器失败：" + (msg || "未知错误"));
+        return null;
+      }
+      // 宿主回空（通常是用户取消）：静默结束
+      if (out.value === null) { return null; }
+      return normalizeHostResult(out.value);
+    });
+  }
+
+  // 移动端给已知路径补授权：调用宿主 authorizeUserFile / authorizeSharedFile，
+  // 入参与 @trimjs/web-app 一致：JSON.stringify({ path })。返回 true/false/null。
+  function mobileAuthorize(method, path) {
+    return mobileCall(method, JSON.stringify({ path: path })).then(function (out) {
+      if (!out.available) {
+        lastAuthorizeError = "系统文件选择器不可用";
+        return null;
+      }
+      if (out.error) {
+        lastAuthorizeError = String((out.error && out.error.message) || out.error || "");
+        return null;
+      }
+      var res = out.value;
+      if (res === null || res === undefined) { return null; }
+      if (typeof res === "boolean") { return res; }
+      if (typeof res.code === "number" && res.code !== 0) {
+        lastAuthorizeError = String(res.msg || ("code " + res.code));
+        return isUnsupportedMethodError(res) ? null : false;
+      }
+      var data = res.data;
+      if (typeof data === "boolean") { return data; }
+      if (typeof data === "string") { return data.length > 0; }
+      if (Object.prototype.toString.call(data) === "[object Array]") { return data.length > 0; }
+      if (data && typeof data === "object") {
+        if (Object.prototype.toString.call(data.paths) === "[object Array]") { return data.paths.length > 0; }
+        return true;
+      }
+      return false;
+    });
+  }
+
   // iframe：直接调宿主 JS SDK。返回 '__NO_HOST__' 表示桥不可用，由调用方回退到授权路由。
   function pickViaHost(opts) {
     return new Promise(function (resolve) {
@@ -598,9 +755,19 @@
 
   // 把宿主返回的各种形状统一成「路径字符串或 null」。
   function normalizeHostResult(res) {
+    if (res && typeof res.code === "number" && res.code !== 0) {
+      // 宿主拒绝时 msg 才是真正原因（例如"路径不在授权范围内"），不能吞成"未选择"
+      if (res.msg && !isCancelText(res.msg)) { toast("warning", res.msg); }
+      else if (!isCancelText(res.msg)) { toast("warning", "未选择目录"); }
+      return null;
+    }
     var list = null;
     if (Object.prototype.toString.call(res) === "[object Array]") {
       list = res;
+    } else if (res && res.data && Object.prototype.toString.call(res.data.paths) === "[object Array]") {
+      list = res.data.paths;
+    } else if (res && res.data && typeof res.data.path === "string") {
+      list = [res.data.path];
     } else if (res && Object.prototype.toString.call(res.data) === "[object Array]") {
       list = res.data;
     } else if (res && typeof res.data === "string") {
@@ -610,12 +777,10 @@
     } else if (res && typeof res.path === "string") {
       list = [res.path];
     }
-    if (!list || !list.length) {
-      if (res && res.msg) {
+    if (!list || !list.length || typeof list[0] !== "string" || !list[0]) {
+      if (res && res.msg && !isCancelText(res.msg)) {
         // 宿主拒绝时 msg 才是真正原因（例如"路径不在授权范围内"），不能吞成"未选择"
         toast("warning", res.msg);
-      } else if (res && typeof res.code === "number" && res.code !== 0) {
-        toast("warning", "未选择目录");
       }
       return null;
     }
@@ -635,7 +800,7 @@
 
     lastPick = {
       at: Date.now(),
-      channel: HOST_FRAME ? "host" : "auth",
+      channel: MOBILE_HOST ? "mobile" : (HOST_FRAME ? "host" : "auth"),
       directory: request.directory !== false,
       stage: "started",
       decision: ""
@@ -645,6 +810,9 @@
       debug("not under gateway prefix, picker disabled");
       lastPick.stage = "disabled";
       return Promise.resolve(null);
+    }
+    if (MOBILE_HOST) {
+      return pickViaMobile(request).then(finishPick);
     }
     if (HOST_FRAME) {
       return probeHost().then(function (ok) {
@@ -831,6 +999,13 @@
   function requestAuthorize(path) {
     var method = isSharedPath(path) ? "authorizeSharedFile" : "authorizeUserFile";
     lastAuthorizeError = "";
+    if (MOBILE_HOST) {
+      // 移动端：直接走 flutter_inappwebview 桥补授权，没有可用的 Web 授权页。
+      // 桥没给出结论时按失败处理，避免再弹一个打不开的窗口。
+      return mobileAuthorize(method, path).then(function (granted) {
+        return granted === null ? false : granted;
+      });
+    }
     var sdk = HOST_FRAME ? window.__qbSdk : null;
     // 只能按宿主方法表判断能不能直调：Penpal shim 无条件定义了 authorizeUserFile /
     // authorizeSharedFile，用 typeof 一律为 function，老宿主会被当成「支持」，
@@ -1744,6 +1919,9 @@
       version: PICKER_VERSION,
       iframe: IS_IFRAME,
       hostFrame: HOST_FRAME,
+      mobileHost: MOBILE_HOST,
+      mobileUA: MOBILE_UA,
+      flutterBridge: hasFlutterBridge(),
       underGateway: UNDER_GATEWAY,
       hostProbeDone: hostProbe.done,
       hostProbeOk: hostProbe.ok,

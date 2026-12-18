@@ -1014,6 +1014,197 @@ console.log('\n[8] 授权回调（authorize-* 无 path）');
     win.document.getElementById('qb-msg').textContent);
 }
 
+// ---------------------------------------------------------------------------
+// 9. fnOS 手机 App WebView：flutter_inappwebview 桥直调（参考 SeedArk / @trimjs/web-app）
+// ---------------------------------------------------------------------------
+console.log('\n[9] 移动端 WebView 文件选择器桥');
+{
+  const MOBILE_UA = 'Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 ' +
+    '(KHTML, like Gecko) Version/4.0 Chrome/120.0 Mobile Safari/537.36 ' +
+    'FNAppType/webview FNAppVer/1.0.0 FNOS/0.9.30';
+
+  function mobileDom(options = {}) {
+    return makeDom('<!doctype html><html><body><input id="m" class="pathDirectory"></body></html>', {
+      ...options,
+      beforeEval(win) {
+        Object.defineProperty(win.navigator, 'userAgent', { value: MOBILE_UA, configurable: true });
+        win.__bridgeCalls = [];
+        if (options.withBridge !== false) {
+          win.flutter_inappwebview = {
+            _platformReady: true,
+            callHandler(fn, ...args) {
+              win.__bridgeCalls.push({ fn, args });
+              if (options.onCall) return options.onCall(win, fn, args);
+              if (fn === 'pickUserFile') {
+                return Promise.resolve(JSON.stringify({
+                  reqId: 'r1', method: fn,
+                  result: JSON.stringify({ code: 0, msg: '', data: ['/vol1/1000/mobile-dir'] }),
+                }));
+              }
+              if (fn === 'authorizeUserFile' || fn === 'authorizeSharedFile') {
+                return Promise.resolve(JSON.stringify({
+                  reqId: 'r2', method: fn,
+                  result: JSON.stringify({ code: 0, msg: '', data: true }),
+                }));
+              }
+              return Promise.resolve('');
+            },
+          };
+        }
+        if (options.beforeEval) options.beforeEval(win);
+      },
+    });
+  }
+
+  // 9a. 原生 WebUI 字段在移动端也被装饰；点击走 callHandler 而不是 window.open
+  const dom = mobileDom();
+  const win = dom.window;
+  const doc = win.document;
+  await tick();
+  const input = doc.querySelector('#m');
+  check('移动端不再被当成独立浏览器：原生字段已装饰', !!buttonOf(input),
+    JSON.stringify(win.__qbPick.diag()));
+  check('diag 标出 mobileHost / flutterBridge',
+    win.__qbPick.diag().mobileHost === true && win.__qbPick.diag().flutterBridge === true,
+    JSON.stringify(win.__qbPick.diag()));
+
+  clickButton(input);
+  await tick(60);
+  const pickCall = win.__bridgeCalls.find((c) => c.fn === 'pickUserFile');
+  check('移动端调用 flutter_inappwebview.callHandler("pickUserFile")', !!pickCall,
+    JSON.stringify(win.__bridgeCalls));
+  let pickParams = null;
+  try { pickParams = pickCall ? JSON.parse(pickCall.args[0]) : null; } catch (e) {}
+  check('pickUserFile 参数是 JSON 字符串且 directory=true',
+    !!pickParams && pickParams.directory === true && pickParams.multiple === false,
+    pickCall ? pickCall.args[0] : '');
+  check('移动端结果回填输入框', input.value === '/vol1/1000/mobile-dir', input.value);
+  check('移动端绝不打开 Web 授权页', win.__opened.length === 0, JSON.stringify(win.__opened));
+  const lp = win.__qbPick.diag().lastPick || {};
+  check('diag 记录 mobile 通道完成', lp.channel === 'mobile' && lp.stage === 'done' &&
+    lp.path === '/vol1/1000/mobile-dir', JSON.stringify(lp));
+
+  // 9b. 兼容 AppBridgeResponse data 为 { paths: [...] } 的宿主版本
+  const domPaths = mobileDom({
+    onCall(win2, fn) {
+      return Promise.resolve(JSON.stringify({
+        reqId: 'r3', method: fn,
+        result: JSON.stringify({ code: 0, msg: '', data: { paths: ['/vol1/1000/data-paths'] } }),
+      }));
+    },
+  });
+  const winPaths = domPaths.window;
+  await tick();
+  clickButton(winPaths.document.querySelector('#m'));
+  await tick(60);
+  check('data.paths 形状同样能回填',
+    winPaths.document.querySelector('#m').value === '/vol1/1000/data-paths',
+    winPaths.document.querySelector('#m').value);
+
+  // 9c. 取消（code 非 0 / 宿主回空）静默结束，不弹错误
+  const domCancel = mobileDom({
+    onCall(win2, fn) {
+      return Promise.resolve(JSON.stringify({
+        reqId: 'r4', method: fn,
+        result: JSON.stringify({ code: 1, msg: 'user canceled', data: [] }),
+      }));
+    },
+  });
+  const winCancel = domCancel.window;
+  await tick();
+  const inputCancel = winCancel.document.querySelector('#m');
+  clickButton(inputCancel);
+  await tick(60);
+  check('取消时不回填', inputCancel.value === '', inputCancel.value);
+  check('取消时不弹错误提示', !winCancel.document.querySelector('.qb-pick-toast.error, .qb-pick-toast.warning'),
+    winCancel.document.body.textContent);
+
+  // 9d. 补授权：写探针失败 → 去授权 → 走 callHandler("authorizeUserFile", JSON string)
+  let denied = true;
+  const authProbes = [];
+  const domAuth = mobileDom({
+    checkDir(path) {
+      authProbes.push(path);
+      return denied
+        ? { success: true, ok: false, errno: 'eacces', message: '没有写入权限', path }
+        : { success: true, ok: true, path };
+    },
+  });
+  const winAuth = domAuth.window;
+  await tick();
+  const inputAuth = winAuth.document.querySelector('#m');
+  clickButton(inputAuth);
+  await tick(60);
+  check('未授权时不回填', inputAuth.value === '', inputAuth.value);
+  const action = winAuth.document.querySelector('.qb-pick-toast-action');
+  check('移动端未授权提示带「去授权」按钮', !!action, winAuth.document.body.textContent);
+  denied = false; // 宿主授权成功后权限立即生效
+  if (action) action.click();
+  await tick(60);
+  const authCall = winAuth.__bridgeCalls.find((c) => c.fn === 'authorizeUserFile');
+  check('补授权调用 callHandler("authorizeUserFile")', !!authCall,
+    JSON.stringify(winAuth.__bridgeCalls));
+  let authParam = null;
+  try { authParam = authCall ? JSON.parse(authCall.args[0]) : null; } catch (e) {}
+  check('authorizeUserFile 入参是 { path } JSON 字符串',
+    !!authParam && authParam.path === '/vol1/1000/mobile-dir', authCall ? authCall.args[0] : '');
+  check('移动端补授权不打开 Web 授权页', winAuth.__opened.length === 0,
+    JSON.stringify(winAuth.__opened));
+  await tick(120);
+  check('移动端授权通过后重新探针并回填', inputAuth.value === '/vol1/1000/mobile-dir',
+    inputAuth.value);
+
+  // 9e. 桥对象晚到：等 flutterInAppWebViewPlatformReady 事件后再调用
+  const domLate = mobileDom({
+    withBridge: false,
+    beforeEval(winLate) {
+      winLate.__lateCalls = [];
+    },
+  });
+  const winLate = domLate.window;
+  await tick();
+  const inputLate = winLate.document.querySelector('#m');
+  clickButton(inputLate);
+  await tick(30);
+  winLate.flutter_inappwebview = {
+    _platformReady: true,
+    callHandler(fn, ...args) {
+      winLate.__lateCalls.push({ fn, args });
+      return Promise.resolve(JSON.stringify({
+        reqId: 'r5', method: fn,
+        result: JSON.stringify({ code: 0, msg: '', data: ['/vol1/1000/late-bridge'] }),
+      }));
+    },
+  };
+  winLate.dispatchEvent(new winLate.Event('flutterInAppWebViewPlatformReady'));
+  await tick(60);
+  check('桥就绪事件后完成选择并回填', inputLate.value === '/vol1/1000/late-bridge', inputLate.value);
+  check('桥就绪后调用了 pickUserFile',
+    winLate.__lateCalls.some((c) => c.fn === 'pickUserFile'), JSON.stringify(winLate.__lateCalls));
+
+  // 9f. 调用报错：给出错误提示，不回退到 window.open
+  const domErr = mobileDom({
+    onCall() { return Promise.reject(new Error('bridge exploded')); },
+  });
+  const winErr = domErr.window;
+  await tick();
+  const inputErr = winErr.document.querySelector('#m');
+  clickButton(inputErr);
+  await tick(60);
+  const errToast = winErr.document.querySelector('.qb-pick-toast.error');
+  check('桥调用失败时提示错误', !!errToast && /bridge exploded/.test(errToast.textContent),
+    errToast ? errToast.textContent : '');
+  check('桥调用失败时不打开 Web 授权页', winErr.__opened.length === 0,
+    JSON.stringify(winErr.__opened));
+  check('失败后按钮恢复可点击', buttonOf(inputErr).disabled === false);
+
+  // 9g. 普通桌面浏览器顶层页面仍然不装饰原生字段（非移动端行为不变）
+  const domDesktop = makeDom('<!doctype html><html><body><input id="d" class="pathDirectory"></body></html>');
+  await tick();
+  check('普通浏览器顶层页面仍不装饰原生字段',
+    !buttonOf(domDesktop.window.document.querySelector('#d')));
+}
+
 console.log('');
 if (failures) {
   console.error(`FAILED: ${failures} 项检查未通过`);

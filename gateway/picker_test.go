@@ -75,6 +75,43 @@ func TestPickerStandaloneGuard(t *testing.T) {
 	}
 }
 
+// TestPickerMobileHostBridge fnOS 手机 / 平板 App 的 WebView 没有 Penpal 桥，
+// 也不支持 Web 的 /app-auth 弹窗流程；按 SeedArk 使用的 @trimjs/web-app 移动端
+// 协议走 flutter_inappwebview.callHandler（pickUserFile / authorize*）。
+// 同时移动端不能被当成独立浏览器而跳过原生 WebUI 的字段装饰。
+func TestPickerMobileHostBridge(t *testing.T) {
+	gw := newTestGW(t, "http://127.0.0.1:1", "")
+	script := string(gw.injectScript())
+
+	for _, want := range []string{
+		"flutter_inappwebview",
+		"flutterInAppWebViewPlatformReady",
+		"callHandler(method",
+		`mobileCall("pickUserFile"`,
+		"mobileAuthorize(method, path)",
+		"FNAppType|FNAppVer|FNOS",
+		"mobile-bridge-unavailable",
+		"var STANDALONE_WEB = UNDER_GATEWAY && !IS_IFRAME && !HOST_FRAME && !MOBILE_HOST;",
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("picker script missing %q", want)
+		}
+	}
+	// 移动端选择绝不能退回 window.open 的 Web 授权页：pick() 必须在 HOST_FRAME 分支前
+	// 单独分派到 pickViaMobile。
+	pickStart := strings.Index(script, "function pick(opts) {")
+	if pickStart < 0 {
+		t.Fatal("pick() missing")
+	}
+	pickBody := script[pickStart:]
+	pickBody = pickBody[:strings.Index(pickBody, "\n  }")]
+	mobileAt := strings.Index(pickBody, "if (MOBILE_HOST) {")
+	hostAt := strings.Index(pickBody, "if (HOST_FRAME) {")
+	if mobileAt < 0 || hostAt < 0 || mobileAt > hostAt {
+		t.Errorf("pick() must dispatch MOBILE_HOST before HOST_FRAME; mobileAt=%d hostAt=%d", mobileAt, hostAt)
+	}
+}
+
 // TestPickerUsesManifestAppName appName 必须是 manifest 里的包名。写死成旧的
 // "qbittorrent" 时，/app-auth 会把请求判成「非本机应用」，授权页秒退并回
 // access_denied —— 表现就是点目录按钮不弹授权窗口、只提示没有授权。
