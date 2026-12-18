@@ -659,6 +659,35 @@ console.log('\n[4] 空页面与脱网关页面');
   await tick();
   check('空页面正常加载', !!empty.window.__qbPick && empty.window.__qbPick.version === empty.window.__qbPickLoaded);
 
+  // fnOS 桌面 iframe：官方 TrimApp SDK 优先，避免自建 Penpal picker 的弹窗生命周期问题。
+  const desktopSdkCalls = [];
+  const desktopSdk = makeDom(
+    '<!doctype html><html><body><input id="desktop-sdk" class="pathDirectory"></body></html>',
+    {
+      beforeEval(win) {
+        win.__qbTrimApp = {
+          isStandaloneWeb: false,
+          ready: () => Promise.resolve(),
+          pickUserFile: (opts) => {
+            desktopSdkCalls.push(opts);
+            return Promise.resolve({ code: 0, msg: '', data: ['/vol1/desktop-sdk'] });
+          },
+        };
+        win.__qbTrimSDKReady = Promise.resolve();
+      },
+    }
+  );
+  await tick();
+  const desktopSdkInput = desktopSdk.window.document.querySelector('#desktop-sdk');
+  check('飞牛桌面 iframe 显示目录选择按钮', !!buttonOf(desktopSdkInput));
+  clickButton(desktopSdkInput);
+  await tick(120);
+  check('桌面 iframe 优先调用官方 TrimApp.pickUserFile', desktopSdkCalls.length === 1 &&
+    desktopSdkCalls[0].directory === true, JSON.stringify(desktopSdkCalls));
+  check('桌面 SDK 选择结果回填输入框', desktopSdkInput.value === '/vol1/desktop-sdk', desktopSdkInput.value);
+  check('桌面 SDK 通道不再重复打开 App Auth 窗口', desktopSdk.window.__opened.length === 0,
+    JSON.stringify(desktopSdk.window.__opened));
+
   // 顶层飞牛 Android WebView：走官方 TrimApp.pickUserFile，不打开 App Auth 回调页。
   const mobileCalls = [];
   const mobile = makeDom(
