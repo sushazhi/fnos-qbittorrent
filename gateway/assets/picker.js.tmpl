@@ -338,6 +338,7 @@
   // 结果只由对应的 pending 请求消费，避免串到其它字段。
   var PICK_RESULT_PREFIX = "qbPickResult:";
   var PICK_ACK_PREFIX = "qbPickAck:";
+  var PICK_RETURN_PREFIX = "qbPickReturn:";
 
   function receivePickResult(data, acknowledge) {
     try {
@@ -402,7 +403,8 @@
   try {
     window.addEventListener("message", function (ev) {
       if (ev.origin !== ORIGIN) { return; }
-      receivePickResult(ev.data, false);
+      // ACK means the original page consumed the matching state.
+      receivePickResult(ev.data, true);
     });
     window.addEventListener("storage", function (ev) {
       if (!ev.key || ev.key.indexOf(PICK_RESULT_PREFIX) !== 0 || !ev.newValue) { return; }
@@ -499,6 +501,8 @@
         return;
       }
       var win = null;
+      // Preserve the exact app URL so the callback can leave this page even when close() is unsupported.
+      try { window.localStorage.setItem(PICK_RETURN_PREFIX + state, window.location.href); } catch (e) {}
       try {
         win = window.open(url, "qbPickAuth", "width=780,height=660,menubar=no,toolbar=no,status=no");
       } catch (e) {
@@ -528,6 +532,8 @@
         if (timer) { clearTimeout(timer); timer = null; }
         if (poll) { clearInterval(poll); poll = null; }
         delete pending[state];
+        try { window.localStorage.removeItem(PICK_RETURN_PREFIX + state); } catch (e) {}
+        try { window.localStorage.removeItem(PICK_ACK_PREFIX + state); } catch (e) {}
         if (activeAuth && activeAuth.state === state) { activeAuth = null; }
       }
       pending[state] = {
