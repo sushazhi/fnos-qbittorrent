@@ -106,7 +106,7 @@
   var returnKey = payload.state ? RETURN_PREFIX + payload.state : '';
   var returnTo = '';
   var callbackPath = window.location.pathname;
-  var appPrefix = callbackPath.replace(/\\/__qb-pick-callback\\.html$/, '');
+  var appPrefix = callbackPath.replace(/\/__qb-pick-callback\.html$/, '');
 
   // Only return to the same app origin and its own gateway prefix.
   try {
