@@ -642,10 +642,21 @@
   // 把宿主返回的各种形状统一成「路径字符串或 null」。
   function normalizeHostResult(res) {
     var list = null;
+    // fnOS @trimjs/web-app 的 pickUserFile 返回 AppBridgeResponse<string[]>：
+    // { code: 0, msg: "", data: { paths: ["/vol1/..."] } }。
+    // 兼容旧宿主/历史 shim 的数组与 path(s) 结构，但不能把 data 对象误当路径。
+    if (res && typeof res.code === "number" && res.code !== 0) {
+      toast("warning", res.msg || "未选择目录");
+      return null;
+    }
     if (Object.prototype.toString.call(res) === "[object Array]") {
       list = res;
+    } else if (res && res.data && Object.prototype.toString.call(res.data.paths) === "[object Array]") {
+      list = res.data.paths;
     } else if (res && Object.prototype.toString.call(res.data) === "[object Array]") {
       list = res.data;
+    } else if (res && res.data && typeof res.data.path === "string") {
+      list = [res.data.path];
     } else if (res && typeof res.data === "string") {
       list = [res.data];
     } else if (res && Object.prototype.toString.call(res.paths) === "[object Array]") {
@@ -653,12 +664,9 @@
     } else if (res && typeof res.path === "string") {
       list = [res.path];
     }
-    if (!list || !list.length) {
+    if (!list || !list.length || typeof list[0] !== "string" || !list[0]) {
       if (res && res.msg) {
-        // 宿主拒绝时 msg 才是真正原因（例如"路径不在授权范围内"），不能吞成"未选择"
         toast("warning", res.msg);
-      } else if (res && typeof res.code === "number" && res.code !== 0) {
-        toast("warning", "未选择目录");
       }
       return null;
     }
