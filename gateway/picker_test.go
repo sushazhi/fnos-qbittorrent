@@ -31,6 +31,9 @@ func TestPickerScriptInjected(t *testing.T) {
 		"qb-pick-btn",
 		"pickUserFile",
 		"postMessage",
+		"https://esm.sh/@trimjs/web-app@latest?bundle",
+		"window.__qbTrimSDKReady",
+		"window.__qbTrimSDKError",
 	} {
 		if !strings.Contains(script, want) {
 			t.Errorf("inject script missing %q", want)
