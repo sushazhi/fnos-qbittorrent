@@ -533,7 +533,6 @@
         if (poll) { clearInterval(poll); poll = null; }
         delete pending[state];
         try { window.localStorage.removeItem(PICK_RETURN_PREFIX + state); } catch (e) {}
-        try { window.localStorage.removeItem(PICK_ACK_PREFIX + state); } catch (e) {}
         if (activeAuth && activeAuth.state === state) { activeAuth = null; }
       }
       pending[state] = {
