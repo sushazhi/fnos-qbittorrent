@@ -14,6 +14,6 @@
     .catch(function (err) {
       window.__qbTrimSDKError = err;
       if (window.console && console.warn) console.warn("[qb-pick] fnOS SDK CDN load/initialization failed", err);
-      throw err;
+      return null;
     });
 })();
