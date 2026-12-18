@@ -25,7 +25,15 @@
 - **许可证文本**：随包提供于 `app/ui/vuetorrent/LICENSE`（MIT 全文，含原始版权声明）
 - **对应源代码获取方式**：<https://github.com/VueTorrent/VueTorrent> （按包内 VueTorrent 版本 tag 获取）
 
-## 3. 本项目（qBittorrent for fnOS 包装层）
+## 3. fnOS Web App SDK（飞牛宿主桥接）
+
+- **组件**：网关注入资源中的 `@trimjs/web-app@0.7.0`（由构建流程打包进 Go 二进制）
+- **上游来源**：<https://www.npmjs.com/package/@trimjs/web-app>
+- **用途**：在飞牛 Android/iOS 顶层 WebView 中调用宿主原生文件选择器；普通浏览器仍使用 Web App Auth，桌面 iframe 保留原有 Penpal 通道。
+- **许可证**：上游 README 声明 MIT；SDK 版本固定为 0.7.0，构建时从 npm 安装并打包，运行时不请求 CDN。
+- **源代码**：<https://github.com/fygonas-labs/web-app>
+
+## 4. 本项目（qBittorrent for fnOS 包装层）
 
 - **许可证**：GPL-2.0
 - **源代码**：<https://github.com/sushazhi/fnos-qbittorrent>
