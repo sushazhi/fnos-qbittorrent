@@ -688,11 +688,11 @@ def build_trim_sdk_bundle():
         sys.exit(1)
     esbuild = os.path.join(GO_GATEWAY_SRC, "node_modules", ".bin",
                            "esbuild.cmd" if os.name == "nt" else "esbuild")
-    proc = subprocess.run(
-        [esbuild, "trim-sdk-entry.js", "--bundle", "--platform=browser",
-         "--format=iife", "--target=es2017", "--outfile=assets/trim-sdk.bundle.js"],
-        cwd=GO_GATEWAY_SRC, capture_output=True, text=True,
-    )
+    esbuild_cmd = [esbuild, "trim-sdk-entry.js", "--bundle", "--platform=browser",
+                   "--format=iife", "--target=es2017", "--outfile=assets/trim-sdk.bundle.js"]
+    if os.name == "nt":
+        esbuild_cmd = ["cmd", "/c"] + esbuild_cmd
+    proc = subprocess.run(esbuild_cmd, cwd=GO_GATEWAY_SRC, capture_output=True, text=True)
     if proc.returncode != 0 or not os.path.isfile(bundle) or os.path.getsize(bundle) <= 10 * 1024:
         log("  ERROR: fnOS SDK bundle 构建失败：", "red")
         log((proc.stdout or "")[-3000:], "red")
