@@ -28,7 +28,7 @@ var (
 	// sysLangTemplate 含 __KEY__/__MARK__/__LOCALES__/__RAW__ 四个占位。
 	sysLangTemplate string
 	// bootHTML 是首屏加载占位层（白屏时看不到反馈，用它解释加载状态）。
-	bootHTML string
+	bootHTML      string
 	trimSDKBundle string
 )
 
