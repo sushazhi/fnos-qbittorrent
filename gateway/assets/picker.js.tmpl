@@ -87,7 +87,7 @@
   // 在拿不到 SDK 会话时不会渲染选择器，而是直接按「应用已授权目录」回 success，
   // 于是点了看起来成功、实际什么都没选。平台也没把 web SDK 暴露到 window 上，
   // 这里不装作能用：点按钮改成明确提示去桌面窗口选。
-  var STANDALONE_WEB = UNDER_GATEWAY && !IS_IFRAME && !HOST_FRAME;
+  var STANDALONE_WEB = UNDER_GATEWAY && !IS_IFRAME && !HOST_FRAME && !window.__qbTrimApp;
   var DEBUG = /[?&]qbdebug=1(?:&|$)/.test(window.location.search);
 
   var HOST_READY_WAIT = 4000;      // 等 Penpal 桥就绪的上限
@@ -673,6 +673,27 @@
     return String(list[0]);
   }
 
+  // fnOS Android/iOS WebView 顶层页面：官方 SDK 直接调用宿主，不走仅 Web 可用的 App Auth 路由。
+  function pickViaMobileSDK(opts) {
+    var app = window.__qbTrimApp;
+    if (!app || typeof app.pickUserFile !== "function") {
+      return Promise.resolve("__NO_MOBILE_SDK__");
+    }
+    return Promise.resolve(window.__qbTrimSDKReady).then(function () {
+      // 普通浏览器的 SDK 会明确报告 standalone；只有真实宿主连接才调用原生选择器。
+      if (app.isStandaloneWeb === true) { return "__NO_MOBILE_SDK__"; }
+      return app.pickUserFile(opts).then(function (res) {
+        return normalizeHostResult(res);
+      });
+    }).catch(function (err) {
+      var msg = (err && err.message) || String(err || "");
+      if (/cancel/i.test(msg)) { return null; }
+      if (lastPick) { lastPick.reason = "mobile-sdk-error"; lastPick.error = msg; }
+      toast("error", "飞牛文件选择器调用失败：" + (msg || "未知错误"));
+      return null;
+    });
+  }
+
   // 统一入口：目录 / 文件；自动选择通道。
   function pick(opts) {
     opts = opts || {};
@@ -686,7 +707,7 @@
 
     lastPick = {
       at: Date.now(),
-      channel: HOST_FRAME ? "host" : "auth",
+      channel: HOST_FRAME ? "host" : (window.__qbTrimApp && !IS_IFRAME ? "mobile-sdk" : "auth"),
       directory: request.directory !== false,
       stage: "started",
       decision: ""
@@ -696,6 +717,16 @@
       debug("not under gateway prefix, picker disabled");
       lastPick.stage = "disabled";
       return Promise.resolve(null);
+    }
+    if (!IS_IFRAME && window.__qbTrimApp) {
+      return pickViaMobileSDK(request).then(function (path) {
+        if (path === "__NO_MOBILE_SDK__") {
+          lastPick.channel = "auth";
+          lastPick.reason = "standalone-browser";
+          return pickViaAuth(request);
+        }
+        return path;
+      }).then(finishPick);
     }
     if (HOST_FRAME) {
       return probeHost().then(function (ok) {
