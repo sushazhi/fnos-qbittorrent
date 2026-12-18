@@ -1,4 +1,5 @@
 // Bundled at build time from the pinned @trimjs/web-app package.
+import { TrimApp } from "@trimjs/web-app";
 (function () {
   "use strict";
   if (typeof window === "undefined" || window.self !== window.top) return;
