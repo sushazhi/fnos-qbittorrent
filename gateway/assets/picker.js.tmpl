@@ -736,8 +736,10 @@
         // fnOS 移动端不能调用 Web-only App Auth；宿主未连接时明确提示，避免跳到
         // 原生选择器/回调页后卡住。普通浏览器仍可使用 Web App Auth。
         if (MOBILE_WEBVIEW) {
-          lastPick.reason = "mobile-host-unavailable";
-          toast("error", "未连接到飞牛客户端文件选择器，请从飞牛 App 内重新打开或更新客户端");
+          lastPick.reason = window.__qbTrimSDKError ? "trim-sdk-cdn-unavailable" : "mobile-host-unavailable";
+          toast("error", window.__qbTrimSDKError
+            ? "无法加载飞牛文件选择器 SDK，请检查设备网络或 CDN 访问"
+            : "未连接到飞牛客户端文件选择器，请从飞牛 App 内重新打开或更新客户端");
           return null;
         }
         lastPick.channel = "auth";
