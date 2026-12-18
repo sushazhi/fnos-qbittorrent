@@ -29,6 +29,7 @@ var (
 	sysLangTemplate string
 	// bootHTML 是首屏加载占位层（白屏时看不到反馈，用它解释加载状态）。
 	bootHTML string
+	trimSDKBundle string
 )
 
 // init 里读嵌入资源，而不是在变量声明处直接调用 mustAssetString：
@@ -39,6 +40,7 @@ func init() {
 	injectTemplate = mustAssetString("assets/inject.js.tmpl")
 	sysLangTemplate = mustAssetString("assets/syslang.js.tmpl")
 	bootHTML = mustAssetString("assets/boot.html")
+	trimSDKBundle = mustAssetString("assets/trim-sdk.bundle.js")
 }
 
 const (
@@ -86,6 +88,11 @@ func (gw *Gateway) injectScript() []byte {
 	out := make([]byte, 0, len(compatScript)+len(rendered)+len(pickerScript))
 	out = append(out, compatScript...)
 	out = append(out, rendered...)
+	if trimSDKBundle != "" {
+		out = append(out, "<script>"...)
+		out = append(out, trimSDKBundle...)
+		out = append(out, "</script>"...)
+	}
 	out = append(out, pickerScript...)
 	gw.injectJS = out
 	return out
