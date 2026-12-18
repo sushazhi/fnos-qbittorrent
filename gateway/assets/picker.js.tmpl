@@ -7,10 +7,9 @@
  *
  * 三种运行环境（必须使用对应宿主通道）：
  *
- *  1) fnOS 桌面 iframe：继续使用 Penpal bridge 的宿主 pickUserFile。
- *  2) fnOS Android/iOS 顶层 WebView：使用本地打包的 @trimjs/web-app TrimApp.pickUserFile，
- *     不走 openAppAuth / 回调页，避免原生选择器选完仍停留在宿主页面。
- *  3) 普通浏览器：使用 Web 专用 /app-auth 路由与回调页。
+ *  1) fnOS 桌面 iframe 与 Android/iOS WebView：优先使用本地打包的官方 TrimApp.pickUserFile。
+ *     桌面 SDK 握手失败时才回退到既有 Penpal bridge；移动端绝不调用 Web-only App Auth。
+ *  2) 普通浏览器：使用 Web 专用 /app-auth 路由与回调页。
  *
  * 选完之后不直接回填，先做一次「授权体检」（见 3.5 节）：
  *  - 调网关 /api/check-dir 真的写一次目录，确认应用进程能写；
@@ -675,7 +674,7 @@
     return String(list[0]);
   }
 
-  // fnOS Android/iOS WebView 顶层页面：官方 SDK 直接调用宿主，不走仅 Web 可用的 App Auth 路由。
+  // fnOS 桌面 iframe / Android/iOS WebView：官方 SDK 直接调用宿主，不走 Web-only App Auth。
   function pickViaTrimSDK(opts) {
     var app = window.__qbTrimApp;
     if (!app || typeof app.pickUserFile !== "function") {
@@ -690,7 +689,7 @@
     }).catch(function (err) {
       var msg = (err && err.message) || String(err || "");
       if (/cancel/i.test(msg)) { return null; }
-      if (lastPick) { lastPick.reason = "mobile-sdk-error"; lastPick.error = msg; }
+      if (lastPick) { lastPick.reason = "trim-sdk-error"; lastPick.error = msg; }
       toast("error", "飞牛文件选择器调用失败：" + (msg || "未知错误"));
       return null;
     });
