@@ -29,7 +29,7 @@ var (
 	sysLangTemplate string
 	// bootHTML 是首屏加载占位层（白屏时看不到反馈，用它解释加载状态）。
 	bootHTML      string
-	trimSDKBundle string
+	trimSDKLoader string
 )
 
 // init 里读嵌入资源，而不是在变量声明处直接调用 mustAssetString：
@@ -40,7 +40,7 @@ func init() {
 	injectTemplate = mustAssetString("assets/inject.js.tmpl")
 	sysLangTemplate = mustAssetString("assets/syslang.js.tmpl")
 	bootHTML = mustAssetString("assets/boot.html")
-	trimSDKBundle = mustAssetString("assets/trim-sdk.bundle.js")
+	trimSDKLoader = mustAssetString("assets/trim-sdk-entry.js")
 }
 
 const (
