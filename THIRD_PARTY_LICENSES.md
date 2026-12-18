@@ -27,10 +27,10 @@
 
 ## 3. fnOS Web App SDK（飞牛宿主桥接）
 
-- **组件**：网关注入资源中的 `@trimjs/web-app@0.7.0`（由构建流程打包进 Go 二进制）
+- **组件**：`@trimjs/web-app`（运行时通过 esm.sh 从 npm `latest` 动态加载）
 - **上游来源**：<https://www.npmjs.com/package/@trimjs/web-app>
 - **用途**：在飞牛 Android/iOS 顶层 WebView 中调用宿主原生文件选择器；普通浏览器仍使用 Web App Auth，桌面 iframe 保留原有 Penpal 通道。
-- **许可证**：上游 README 声明 MIT；SDK 版本固定为 0.7.0，构建时从 npm 安装并打包，运行时不请求 CDN。
+- **许可证**：上游 README 声明 MIT；SDK 不固定版本、不随 FPK 打包，运行时需要访问 CDN。
 - **源代码**：<https://github.com/fygonas-labs/web-app>
 
 ## 4. 本项目（qBittorrent for fnOS 包装层）
