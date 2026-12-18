@@ -67,16 +67,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v7
 
-      # 移动端 fnOS WebView 不提供桌面 Penpal bridge；将官方 SDK 固定版本
-      # 打包进网关注入脚本，运行时不依赖 NAS 访问 CDN。
-      - name: Bundle fnOS Web App SDK
-        uses: actions/setup-node@v4
-        with:
-          node-version: 24
-      - name: Build local fnOS SDK asset
-        run: |
-          set -e
-
       # 统一网关代理用 Go 实现（gateway/），需要 Go 工具链做 vet/test 与跨架构编译。
       # v6 起 setup-go 已迁到 Node 24；继续用 v5 会被 runner 强制跑在 Node 24 上，
       # 每次构建都在作业摘要里打一条 Node 20 弃用告警。
