@@ -334,90 +334,50 @@
   // 判断是「页面自己秒退」还是「被弹窗策略掐掉」。
   var lastAuthUrl = "";
 
-  // 回调结果优先走 opener.postMessage；移动端 WebView 可能没有 opener，
-  // 因此用同源 localStorage 事件作为跨窗口兜底。state 是一次性随机令牌，
-  // 结果只由对应的 pending 请求消费，避免串到其它字段。
-  var PICK_RESULT_PREFIX = "qbPickResult:";
-  var PICK_ACK_PREFIX = "qbPickAck:";
-  var PICK_RETURN_PREFIX = "qbPickReturn:";
-
-  function receivePickResult(data, acknowledge) {
-    try {
-      if (!data || data.type !== "qb:pick" || typeof data.state !== "string") { return; }
-      var entry = pending[data.state];
-      if (lastPick) {
-        lastPick.authMsg = {
-          status: String(data.status || ""),
-          error: String(data.error || ""),
-          method: String(data.method || ""),
-          appName: String(data.appName || ""),
-          stateMatch: !!entry
-        };
-      }
-      if (!entry) { debug("unmatched auth result", data); return; }
-      try { window.localStorage.removeItem(PICK_RESULT_PREFIX + data.state); } catch (e) {}
-      if (acknowledge) {
-        try { window.localStorage.setItem(PICK_ACK_PREFIX + data.state, String(Date.now())); } catch (e) {}
-      }
-      delete pending[data.state];
-      if (entry.kind === "authorize") {
-        if (data.status === "success") { entry.resolve(true); return; }
-        if (data.status === "error" && data.error) { lastAuthorizeError = String(data.error); }
-        entry.resolve(data.status === "error" ? false : null);
-        return;
-      }
-      var paths = data.paths || [];
-      if (data.status === "success" && paths.length) {
-        entry.resolve(paths[0]);
-      } else {
-        if (data.status === "error" && data.error) {
-          if (lastPick) { lastPick.reason = "auth-error:" + data.error; }
-          toast("error", data.error === "access_denied" ? "没有获得该目录的授权" : ("授权失败：" + data.error));
-        }
-        entry.resolve(null);
-      }
-    } catch (e) {
-      debug("receive auth result failed", e);
-    }
-  }
-
-  function consumeStoredPickResults() {
-    try {
-      var keys = [];
-      for (var state in pending) {
-        if (Object.prototype.hasOwnProperty.call(pending, state)) {
-          keys.push(PICK_RESULT_PREFIX + state);
-        }
-      }
-      for (var i = 0; i < keys.length; i++) {
-        var raw = window.localStorage.getItem(keys[i]);
-        if (!raw) { continue; }
-        try { receivePickResult(JSON.parse(raw), true); } catch (e) {
-          window.localStorage.removeItem(keys[i]);
-        }
-      }
-    } catch (e) {
-      debug("read shared auth results failed", e);
-    }
-  }
-
+  // 回调页把结果 postMessage 回来；只认同源且 state 对得上的消息。
   try {
     window.addEventListener("message", function (ev) {
-      if (ev.origin !== ORIGIN) { return; }
-      // ACK means the original page consumed the matching state.
-      receivePickResult(ev.data, true);
-    });
-    window.addEventListener("storage", function (ev) {
-      if (!ev.key || ev.key.indexOf(PICK_RESULT_PREFIX) !== 0 || !ev.newValue) { return; }
-      try { receivePickResult(JSON.parse(ev.newValue), true); } catch (e) {}
-    });
-    window.addEventListener("pageshow", consumeStoredPickResults);
-    window.addEventListener("focus", consumeStoredPickResults);
-    document.addEventListener("visibilitychange", function () {
-      if (!document.hidden) { consumeStoredPickResults(); }
+      try {
+        if (ev.origin !== ORIGIN) { return; }
+        var data = ev.data;
+        if (!data || data.type !== "qb:pick" || typeof data.state !== "string") { return; }
+        var entry = pending[data.state];
+        // 把系统回调的原始结论留在 lastPick 里：失败时能直接看出是 access_denied、
+        // state 没对上，还是系统根本没回话。
+        if (lastPick) {
+          lastPick.authMsg = {
+            status: String(data.status || ""),
+            error: String(data.error || ""),
+            method: String(data.method || ""),
+            appName: String(data.appName || ""),
+            stateMatch: !!entry
+          };
+        }
+        if (!entry) { debug("unmatched auth message", data); return; }
+        delete pending[data.state];
+        // 补授权通道：回调里没有 path，status=success 就代表授权通过。
+        if (entry.kind === "authorize") {
+          if (data.status === "success") { entry.resolve(true); return; }
+          if (data.status === "error" && data.error) { lastAuthorizeError = String(data.error); }
+          entry.resolve(data.status === "error" ? false : null);
+          return;
+        }
+        var paths = data.paths || [];
+        if (data.status === "success" && paths.length) {
+          entry.resolve(paths[0]);
+        } else {
+          if (data.status === "error" && data.error) {
+            if (lastPick) { lastPick.reason = "auth-error:" + data.error; }
+            toast("error", data.error === "access_denied" ? "没有获得该目录的授权" : ("授权失败：" + data.error));
+          }
+          entry.resolve(null);
+        }
+      } catch (e) {
+        debug("message handler failed", e);
+      }
     });
   } catch (e) {
-    debug("bind auth result listeners failed", e);
+    debug("bind message listener failed", e);
   }
 
   // 宿主桥是否真的可用：不能只看 sdk.ready（shim 在没连上时也会置位），
@@ -503,7 +463,7 @@
       }
       var win = null;
       // Preserve the exact app URL so the callback can leave this page even when close() is unsupported.
-      try { window.localStorage.setItem(PICK_RETURN_PREFIX + state, window.location.href); } catch (e) {}
+
       try {
         win = window.open(url, "qbPickAuth", "width=780,height=660,menubar=no,toolbar=no,status=no");
       } catch (e) {
@@ -533,7 +493,7 @@
         if (timer) { clearTimeout(timer); timer = null; }
         if (poll) { clearInterval(poll); poll = null; }
         delete pending[state];
-        try { window.localStorage.removeItem(PICK_RETURN_PREFIX + state); } catch (e) {}
+
         if (activeAuth && activeAuth.state === state) { activeAuth = null; }
       }
       pending[state] = {
