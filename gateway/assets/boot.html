@@ -1,16 +1,28 @@
-<div id="qb-boot" style="position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;background:#f8fafc;color:#0f172a;opacity:1;transition:opacity .25s ease;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;"><div style="text-align:center;max-width:80vw;"><div style="width:34px;height:34px;margin:0 auto 16px;border:3px solid rgba(15,23,42,.15);border-top-color:#0ea5e9;border-radius:50%;animation:qbBootSpin .9s linear infinite;"></div><div style="font-size:14px;letter-spacing:.3px;">正在加载 qBittorrent 界面…</div><div id="qb-boot-hint" style="margin-top:10px;font-size:12px;line-height:1.7;color:#64748b;"></div></div></div><style>@keyframes qbBootSpin{to{transform:rotate(360deg)}}@media (prefers-color-scheme:dark){#qb-boot{background:#0f172a;color:#e2e8f0}#qb-boot>div>div:first-child{border-color:rgba(226,232,240,.2);border-top-color:#38bdf8}#qb-boot-hint{color:#94a3b8}}</style><script>(function(){var el=document.getElementById("qb-boot");if(!el)return;var t0=(new Date()).getTime(),done=false,authState="pending",authSettledAt=0,mo=null,iv=null,lastHintSec=-1;
+<div id="qb-boot" style="position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483000;display:flex;align-items:center;justify-content:center;background:#f8fafc;color:#0f172a;opacity:1;transition:opacity .25s ease;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;"><div style="text-align:center;max-width:80vw;"><div style="width:34px;height:34px;margin:0 auto 16px;border:3px solid rgba(15,23,42,.15);border-top-color:#0ea5e9;border-radius:50%;animation:qbBootSpin .9s linear infinite;"></div><div style="font-size:14px;letter-spacing:.3px;">正在加载 qBittorrent 界面…</div><div id="qb-boot-hint" style="margin-top:10px;font-size:12px;line-height:1.7;color:#64748b;"></div></div></div><style>@keyframes qbBootSpin{to{transform:rotate(360deg)}}@media (prefers-color-scheme:dark){#qb-boot{background:#0f172a;color:#e2e8f0}#qb-boot>div>div:first-child{border-color:rgba(226,232,240,.2);border-top-color:#38bdf8}#qb-boot-hint{color:#94a3b8}}</style><script>(function(){
 /* VueTorrent 启动时 isAuthenticated 为 false，路由守先把首屏定到 /login，
  * 等它自己的 fetchAuthStatus（GET api/v2/app/version）成功后才切到主界面。
- * 网关免登录时这段等待会闪一下登录框：这里先记录 /api/v2/*（auth/* 除外）
- * 的真实响应结果，遮罩层据此决定何时揭开——认证成功就等登录页被主界面
- * 替换后再揭开；明确失败则照常露出登录页。 */
+ * 网关免登录时这段等待会闪一下登录框：这里记录 /api/v2/*（auth/* 除外）的
+ * 真实响应结果，同时盯住 history 路由切换，遮罩层据此决定何时揭开。
+ *
+ * 为什么不能只看「认证成功 + 登录框不在 DOM 里」：VueTorrent 的路由组件是
+ * 异步 import 的，认证往往比 Login 分包先返回；此时 #app 里已有 VApp 外壳
+ * （或刚挂上导航栏）但登录表单还没渲染，登录框"暂时不可见"并不代表已经
+ * 跳过登录页。若此时揭开，Login 分包到达后仍会闪一下登录框再被主界面替换。
+ * 认证成功必须再等到一次「认证之后确认的路由切换」且当前不在 /login，才
+ * 说明登录页不会再出现。 */
+var el=document.getElementById("qb-boot");if(!el)return;
+var t0=(new Date()).getTime(),done=false,authState="pending",authSettledAt=0,navVersion=0,authNavVersion=0,mo=null,iv=null,lastHintSec=-1;
 function isAuthProbe(u){try{return /(?:^|\/)api\/v2\/(?!auth(?:\/|$))/.test(String(u||""));}catch(e){return false;}}
-function markAuth(ok){if(authState!=="pending")return;authState=ok?"ok":"failed";authSettledAt=(new Date()).getTime();try{window.dispatchEvent(new Event("qb-auth-state"));}catch(e){}}
+function markAuth(ok){if(authState!=="pending")return;authState=ok?"ok":"failed";authSettledAt=(new Date()).getTime();authNavVersion=navVersion;try{window.dispatchEvent(new Event("qb-auth-state"));}catch(e){}}
 try{if(window.XMLHttpRequest){var XO=XMLHttpRequest.prototype.open,XS=XMLHttpRequest.prototype.send;XMLHttpRequest.prototype.open=function(m,u){try{this.__qbAuthProbe=isAuthProbe(u);}catch(e){}return XO.apply(this,arguments);};XMLHttpRequest.prototype.send=function(){if(this.__qbAuthProbe){var x=this;try{x.addEventListener("loadend",function(){markAuth(x.status>=200&&x.status<300);});}catch(e){}}return XS.apply(this,arguments);};}}catch(e){}
 try{if(window.fetch){var F=window.fetch;window.fetch=function(input,init){var u="";try{u=typeof input==="string"?input:(input&&input.url)||"";}catch(e){}var p=F.apply(this,arguments);if(isAuthProbe(u)){try{p.then(function(r){markAuth(!!r&&r.status>=200&&r.status<300);},function(){markAuth(false);});}catch(e){}}return p;};}}catch(e){}
 function appHasContent(){var a=document.getElementById("app");return !!(a&&a.children&&a.children.length>0);}
 function loginVisible(){var a=document.getElementById("app");if(!a)return false;try{return !!a.querySelector('#username,input[name="username"],input[autocomplete="username"],input[type="password"]');}catch(e){return false;}}
-function ready(){if(!appHasContent())return false;var now=(new Date()).getTime();if(authState==="failed")return true;if(authState==="ok"){if(!loginVisible())return true;return authSettledAt>0&&now-authSettledAt>2000;}return (loginVisible()&&now-t0>5000)||now-t0>8000;}
+function onLoginRoute(){try{return /^#\/login(?:\/|\?|$)/.test(String(window.location.hash||""));}catch(e){return false;}}
+function bumpNav(){navVersion++;check();try{setTimeout(check,0);}catch(e){}}
+try{if(window.history){var _ps=window.history.pushState,_rs=window.history.replaceState;if(typeof _ps==="function"){window.history.pushState=function(){var r=_ps.apply(this,arguments);bumpNav();return r;};}if(typeof _rs==="function"){window.history.replaceState=function(){var r=_rs.apply(this,arguments);bumpNav();return r;};}}}catch(e){}
+try{if(window.addEventListener){window.addEventListener("hashchange",bumpNav);}}catch(e){}
+function ready(){if(!appHasContent())return false;var now=(new Date()).getTime();if(authState==="failed")return true;if(authState==="ok"){if(!loginVisible()&&navVersion>authNavVersion&&!onLoginRoute())return true;return now-authSettledAt>8000;}return (loginVisible()&&now-t0>5000)||now-t0>8000;}
 function hide(){if(done)return;done=true;if(mo){try{mo.disconnect();}catch(e){}mo=null;}if(iv){clearInterval(iv);iv=null;}el.style.pointerEvents="none";el.style.opacity="0";setTimeout(function(){if(el&&el.parentNode)el.parentNode.removeChild(el);},400);}
 function check(){if(!done&&ready())hide();}
 function boot(){if(!document.getElementById("app")){hide();return;}check();if(done)return;try{var a=document.getElementById("app");if(a&&window.MutationObserver){mo=new MutationObserver(check);mo.observe(a,{childList:true,subtree:true});}}catch(e){}window.addEventListener("qb-auth-state",check);iv=setInterval(function(){if(done)return;check();if(done)return;var s=Math.floor(((new Date()).getTime()-t0)/1000);if(s===lastHintSec)return;lastHintSec=s;var h=document.getElementById("qb-boot-hint");if(!h)return;if(s>=45){h.textContent="加载时间过长。请确认应用已在「应用中心」中启动，或稍后重试。";}else if(s>=15){h.textContent="网络较慢，仍在加载（已等待 "+s+" 秒）…";}},200);}

@@ -333,7 +333,9 @@ func TestRewriteHTMLNativeUI(t *testing.T) {
 // TestBootOverlayWaitsForAutoLogin 固定免登录首屏不闪登录框的关键行为：
 //   - 遮罩层首帧即可见（opacity:1），否则 VueTorrent 渲染登录页的那一瞬间会漏出来；
 //   - 揭开时机按 VueTorrent 的 API 鉴权结果判断，认证成功后还要等登录页被主界面
-//     替换掉才揭开；不能退回「#app 一有子节点就揭开」，那正是登录框一闪而过的来源。
+//     替换掉才揭开；不能退回「#app 一有子节点就揭开」，那正是登录框一闪而过的来源；
+//   - 还得等到认证之后的一次路由切换且不在 /login：Login 是异步分包，鉴权常常比
+//     登录页先完成，光看「当前没有登录输入框」会在登录页尚未来得及渲染时提前揭开。
 func TestBootOverlayWaitsForAutoLogin(t *testing.T) {
 	gw := newTestGW(t, "http://127.0.0.1:1", "")
 	src := []byte(`<!doctype html><html><head><title>VueTorrent</title></head>` +
@@ -346,6 +348,9 @@ func TestBootOverlayWaitsForAutoLogin(t *testing.T) {
 		`api\/v2\/`,
 		`qb-auth-state`,
 		`loginVisible`,
+		`pushState`,
+		`onLoginRoute`,
+		`navVersion>authNavVersion`,
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("boot overlay missing %q", want)
