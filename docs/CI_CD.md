@@ -66,7 +66,7 @@ if [ "${TOMORROW}" = "01" ]; then ... # 今天是本月最后一天
 
 ### VueTorrent 版本同步（`vuetorrent.version`）
 
-VueTorrent 是打进 `app/ui/vuetorrent/` 的 WebUI，发版节奏与 qBittorrent 无关。它的「包内版本」由仓库根目录的 `vuetorrent.version` 锁定（单行版本号，如 `2.38.0`）：
+VueTorrent 是打进 `app/ui/vuetorrent/` 的 WebUI，发版节奏与 qBittorrent 无关。它的「包内版本」由仓库根目录的 `vuetorrent.version` 锁定（单行版本号，如 `2.40.0`）：
 
 - **构建侧**：`build-and-release.yml` 默认读这个文件决定下载哪个 VueTorrent 版本，不再默认取 `latest`。这样同一个 tag 隔几天重建得到的是同一个 WebUI，manifest/changelog 里写的版本和包内文件也对得上。
 - **同步侧**：月度同步工作流用 `scripts/check_vuetorrent.py` 比对「上游 latest」与「锁定版本」，每月一次。
@@ -176,7 +176,7 @@ python3 scripts/check_vuetorrent.py --latest 2.39.0 --write
 
 - **二进制来源**: userdocs/qbittorrent-nox-static (musl 静态)
 - **qBittorrent / libtorrent 版本**: 以仓库根目录 `manifest` 为准（当前 5.3.1，对应上游 libtorrent 2.1.3）
-- **VueTorrent 版本**: 以仓库根目录 `vuetorrent.version` 为准（当前 2.38.0）；老 tag 没有该文件时退回 `latest`
+- **VueTorrent 版本**: 以仓库根目录 `vuetorrent.version` 为准（当前 2.40.0）；老 tag 没有该文件时退回 `latest`
 - **上游 tag**: 优先由调用方通过 `qbt_release_tag` 传入；未传时按 `manifest` 的 qBittorrent 版本匹配，并取 libtorrent 最高的一条
 
 ### 构建产物

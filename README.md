@@ -2,8 +2,8 @@
 
 **功能强大的BitTorrent下载工具**，飞牛NAS版，接入统一网关。
 
-![qBittorrent](https://img.shields.io/badge/qBittorrent-5.3.1--2-blue?style=flat-square&logo=qbittorrent)
-![VueTorrent](https://img.shields.io/badge/VueTorrent-2.38.0-purple?style=flat-square&logo=vue.js)
+![qBittorrent](https://img.shields.io/badge/qBittorrent-5.3.2-blue?style=flat-square&logo=qbittorrent)
+![VueTorrent](https://img.shields.io/badge/VueTorrent-2.40.0-purple?style=flat-square&logo=vue.js)
 ![Platform](https://img.shields.io/badge/Platform-fnOS_1.2.0401+-green?style=flat-square&logo=nas)
 ![MCP](https://img.shields.io/badge/MCP-%E2%9C%93%20AI%E6%8E%A5%E5%85%A5-8A2BE2?style=flat-square)
 ![License](https://img.shields.io/badge/License-GPL--2.0-blue?style=flat-square)
@@ -16,7 +16,7 @@
 |------|------|
 | 🌐 **统一网关** | 接入fnOS网关，通过系统地址直接访问，无需配置端口 |
 | 🔓 **自动免登录** | 网关用 qBittorrent 的 Web API Key 替浏览器完成 API 鉴权，与「跳过身份验证」开关、WebUI 密码都无关 |
-| 🎨 **智能适配** | VueTorrent iframe打开，原生WebUI自动弹出新标签页并关闭app窗口 |
+| 🎨 **智能适配** | VueTorrent iframe打开，原生WebUI自动弹出新标签页并关闭app窗口；顶栏提供纯图标快捷入口（选择/打开下载目录、新标签页、MCP 设置） |
 | 📡 **完整BT协议** | 支持BitTorrent v1/v2，DHT/PEX/LSD P2P网络 |
 | 📰 **RSS订阅** | 支持RSS自动下载，订阅管理 |
 | 🔍 **搜索引擎** | 内置多引擎搜索，聚合结果 |
@@ -33,10 +33,10 @@
 
 | 使用的WebUI | 行为 |
 |------------|------|
-| **VueTorrent** | 在fnOS iframe 中正常打开，窗口头部提供"新标签页打开"按钮 |
+| **VueTorrent** | 在fnOS iframe 中正常打开，窗口顶栏提供纯图标快捷入口（选择下载目录、打开下载目录、新标签页打开、MCP 设置）；移动端悬浮按钮提供对应快捷操作 |
 | **qBittorrent原生WebUI** | iframe 中自动弹出新标签页，原 app 窗口自动关闭 |
 
-VueTorrent 为默认WebUI，如需切换至原生WebUI请在 qBittorrent 设置中关闭"使用备用WebUI"。
+VueTorrent 为默认WebUI，如需切换至原生WebUI请在应用设置中选择「qBittorrent 原生」，或在 qBittorrent 设置中关闭「使用备用WebUI」。原生 WebUI 通过网关登录时，提交的账号密码会转发给 qBittorrent 完成真实校验并透传 `SID` Cookie；免登录模式下空凭据的误触登录/注销仍由网关就地应答，避免触发失败登录封禁。
 
 > ⚠️ **弹窗提醒**：原生WebUI自动打开新标签页依赖 `window.open()`。请在浏览器中**允许 fnOS 站点弹出窗口**，否则 `window.open()` 会被拦截。拦截后会在窗口头部显示"新标签页打开"按钮，需手动点击打开。
 
@@ -73,6 +73,8 @@ VueTorrent 为默认WebUI，如需切换至原生WebUI请在 qBittorrent 设置�
 - 自动剥离 `/app/qBittorrent-VueTorrent` 路径前缀
 - 免登录由网关注入 Web API Key 实现：转发 `/api/v2/*` 时带上 `Authorization: Bearer <Web API Key>`，Key 只在服务端使用，也不依赖 `LocalHostAuth`
 - 注入只作用于 `/api/v2/*`（跳过 `auth/*`，静态资源不带 Key）；浏览器送来的 `Authorization` / `X-API-Key` 一律丢弃
+- 原生 WebUI：带非空账号密码的 `POST /api/v2/auth/login` 转发给 qBittorrent 校验并透传 `Set-Cookie: SID`；空凭据的登录/注销误触由网关就地应答；原生 UI 首页按 Cookie 会话变化，不做 HTML 缓存（VueTorrent 首页仍缓存）
+- 首页加载失败兜底：boot 脚本对 12s 未挂载 / 15s 硬超时给出兜底与诊断面板（`#qb-boot-diag`），避免长期停在加载遮罩
 - Key 先探测后使用，被上游拒绝时立即熔断并退回原行为，不会把免登录从可用变不可用
 - 启动自检（`verify-api-key`）：默认「不跳过本机认证」时若 Key 确定失效，自动退回 `LocalHostAuth=false` 并重启一次，避免锁死
 - 拦截 `fetch`/`XMLHttpRequest`/`WebSocket` 中的绝对路径请求
@@ -93,13 +95,13 @@ VueTorrent 为默认WebUI，如需切换至原生WebUI请在 qBittorrent 设置�
 
 1. 打开 **应用中心** → 左下角 **手动安装**
 2. 选择对应架构的fpk文件：
-   - x86设备：`qBittorrent-VueTorrent-5.3.1-2-amd64.fpk`
-   - ARM设备：`qBittorrent-VueTorrent-5.3.1-2-arm64.fpk`
+   - x86设备：`qBittorrent-VueTorrent-5.3.2-0-amd64.fpk`
+   - ARM设备：`qBittorrent-VueTorrent-5.3.2-0-arm64.fpk`
 
 或命令行：
 
 ```bash
-appcenter-cli install-local qBittorrent-VueTorrent-5.3.1-2-arm64.fpk
+appcenter-cli install-local qBittorrent-VueTorrent-5.3.2-0-arm64.fpk
 ```
 
 ---
@@ -113,8 +115,8 @@ appcenter-cli install-local qBittorrent-VueTorrent-5.3.1-2-arm64.fpk
 python build.py
 
 # 指定版本与架构（版本形态 x.y.z-N：前三段是上游版本，N 是打包修订号）
-python build.py --version 5.3.1-2 --arch amd64
-python build.py --version 5.3.1-2 --arch arm64
+python build.py --version 5.3.2-0 --arch amd64
+python build.py --version 5.3.2-0 --arch arm64
 
 # 强制重新下载所有依赖
 python build.py --force
@@ -185,7 +187,7 @@ fnOS 按包标识区分应用，**新包对它来说是一个全新应用**，�
 | 下载文件 | `@appshare/qbittorrent` | 仍指向 `@appshare/qbittorrent` | **原地不动**（种子里记的是绝对路径，搬动会打断做种） |
 | 网关访问路径 | `/app/qbittorrent` | `/app/qBittorrent-VueTorrent` | 旧入口随旧包一起消失，桌面图标自动指向新路径 |
 
-> 📦 **版本号**：最近已发布的 tag 是 `v5.3.1-1`（旧包名），本包为 `5.3.1-2`。tag `v5.3.1-1` 属于
+> 📦 **版本号**：旧包名最后发布为 `v5.3.1-1`；新包从 `5.3.1-2` 起沿用同一上游版本线，当前版本为 `5.3.2-0`。tag `v5.3.1-1` 属于
 > 旧包名的发布，同一个 tag 不能复用（Release 资产也还挂在那个 tag 上）；新包作为「新应用」
 > 首发，沿用同一上游版本线、只递增打包修订号，与仓库既有发版规则一致。安装包文件名也随之
 > 变成 `qBittorrent-VueTorrent-<版本>-<架构>.fpk`（fnOS 应用中心按包名匹配上传文件）。
@@ -327,14 +329,14 @@ qBittorrent 没有「信任上游网关身份」这种模式，它只认自己�
 2. 转发 `/api/v2/*` 时注入 `Authorization: Bearer <Key>`；WebUI 静态文件本身不需要会话，前端只在 API 401/403 时才显示登录页，因此登录页不再出现。
 3. Key 先探测 `/api/v2/app/webapiVersion` 确认可用才注入；被上游 401/403 拒绝时立即熔断 2 分钟并退回原鉴权行为，避免改坏配置后整页报错。
 4. 启动时再自检一次（`qbittorrent-gateway verify-api-key <port> <key>`）：Key 被 qBittorrent 明确拒绝（401/403）就说明「不跳过本机认证 + Key 失效 = 会锁在登录页」，此时自动把 `LocalHostAuth` 改回 `false` 并重启 qBittorrent，把「打不开」降级成「免登录暂时失效」。连不上/超时不算失效，不会去改配置。
-5. 只要 Key 可用，`POST /api/v2/auth/login` 与 `/api/v2/auth/logout` 由网关就地应答（`200 Ok.`），**不转发给 qBittorrent**。点「注销」后弹出的登录框、或直接点它的关闭按钮，都不会变成一次失败登录——否则 qBittorrent 会按失败次数封 IP（默认 5 次），点几下就把自己锁在门外。Key 不可用时这两个端点照旧转发，让用户能用密码正常登录。
+5. 只要 Key 可用，`/api/v2/auth/logout` 与**空凭据的** `POST /api/v2/auth/login` 由网关就地应答（`200 Ok.`），不转发给 qBittorrent：VueTorrent 点「注销」后弹出的登录框、或直接点它的关闭按钮（只带空凭据）都不会变成一次失败登录——否则 qBittorrent 会按失败次数封 IP（默认 5 次），点几下就把自己锁在门外。**带非空用户名+密码的登录请求会原样转发给 qBittorrent** 校验并透传 `Set-Cookie: QBT_SID_<port>`，用于原生 WebUI 或手动登录场景；Key 不可用时登录/注销都照旧转发。
 
 安全上刻意收紧的几处：
 
 | 约束 | 原因 |
 |------|------|
 | 只注入 `/api/v2/*`，且跳过 `/api/v2/auth/*` | 带 Bearer 访问非 API 路径会被 qBittorrent 直接 404；`auth/*` 本就禁止 Bearer 会话调用（登录/登出/轮换 Key 留给用户自己） |
-| `auth/login`、`auth/logout` 只在 Key 可用时由网关代答 | 免登录下这两个动作没有意义；转发只会让 qBittorrent 记账失败次数。Key 不可用时立即退回转发，不会把「配置坏了」伪装成「已登录」 |
+| `auth/login` 按凭据区分处理：空凭据由网关代答、带账号密码转发校验并透传 SID；`auth/logout` 在 Key 可用时由网关代答 | 原生 WebUI 需要真实 `SID` Cookie 才能进入主界面，不能被网关伪造的「Ok.」挡住；同时关掉免登录下误触登录导致的失败计数 |
 | 丢弃浏览器送来的 `Authorization` / `X-API-Key` | 防止前端覆盖网关凭据，也避免 Key 经由请求头外泄 |
 | Key 不进页面 / cookie / 响应头 | 网关只在服务端使用它；但 qBittorrent 自己会在 WebUI 设置的「Web API Key」里展示（`web_ui_api_key`），所以要把它当密码对待 |
 | 熔断 + 兜底 | Key 不可用时行为与旧版本完全一致，不会因为一次配置漂移把用户锁在登录页外 |
@@ -353,7 +355,7 @@ qBittorrent 没有「信任上游网关身份」这种模式，它只认自己�
 
 规则是「后写者赢」：
 
-- 应用设置里的**密码留空 = 保持不变**，填了才写；用户名回显当前值，改成什么就写什么。
+- 应用设置里的**密码留空 = 保持不变**，填了才写；用户名留空也保持不变，填写则修改为新用户名（飞牛设置表单不会预填当前用户名，页面上会标注「可选，留空保持不变」）。
 - 应用侧会把自己上次写进 `qBittorrent.conf` 的用户名 / 密码哈希记在
   `/vol1/@appdata/qBittorrent-VueTorrent/.webui_cred_applied`（权限 600，只存哈希不存明文）。
   保存应用设置时先和这个记录比较：相同说明你没在应用设置里改过，**conf 现值（可能刚在 WebUI 里改过）保持不动**；不同才写入并更新记录。
@@ -661,7 +663,7 @@ qBittorrent WebUI API 有 100+ 端点，除上述专属工具外，`qb_api_reque
 - `-N` 只压得过同一版本线内的包，压不过已安装的同前缀四段版本（`5.3.1-99 < 5.3.1.1`）；历史上发布过四段的版本线，只能靠抬高前三段越过。
 - 不再使用四段 `x.y.z.N`：fnpack 1.3.x 会直接拒绝该形态，无法签名打包；`-N` 是 fnpack 原生接受的形态。
 - **产物名与发布资产名跟随 appname**：`<appname>-<版本>-<架构>.fpk`（当前即 `qBittorrent-VueTorrent-<版本>-<架构>.fpk`）。fnOS 应用中心按包名匹配上传的文件，`build.py` 与 CI 都从 `manifest` 的 appname 推导，**不要在任何一处写死包名**。
-- 发版前可在真机预检升级判定：`fnos-cli app install-fpk qBittorrent-VueTorrent-5.3.1-2-arm64.fpk --volume-id <id> --dry-run --yes`，确认输出里 `canUpgrade` 为 true。
+- 发版前可在真机预检升级判定：`fnos-cli app install-fpk qBittorrent-VueTorrent-5.3.2-0-arm64.fpk --volume-id <id> --dry-run --yes`，确认输出里 `canUpgrade` 为 true。
 - 应用更新统一通过 fnOS 应用中心发布和安装；GitHub Release 仅用于项目构建产物与版本说明。
 
 ---
