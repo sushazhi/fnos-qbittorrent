@@ -23,6 +23,11 @@
   }
   #qb-msg { font-size: 15px; font-weight: 600; margin-bottom: 8px; }
   .hint { color: #6b7280; font-size: 12px; }
+  #qb-close-btn {
+    margin-top: 16px; padding: 8px 20px; border: 0; border-radius: 999px;
+    background: #0a84ff; color: #fff; font: inherit; font-size: 13px; cursor: pointer;
+  }
+  #qb-close-btn:hover { background: #0071e3; }
   @media (prefers-color-scheme: dark) {
     body { background: #16181d; color: #eceef3; }
     .card { background: #1f2229; box-shadow: 0 18px 50px rgba(0, 0, 0, .5); }
@@ -35,6 +40,7 @@
   <div class="icon">✓</div>
   <div id="qb-msg">正在返回选择结果…</div>
   <div class="hint" id="qb-hint" hidden>请回到 qBittorrent 页面手动重新选择。</div>
+  <button type="button" id="qb-close-btn" hidden>关闭此标签页</button>
 </div>
 <script>
 /*
@@ -104,18 +110,49 @@
     }
   } catch (e) {}
 
+  var closeBtn = document.getElementById('qb-close-btn');
+  if (closeBtn) {
+    closeBtn.addEventListener('click', function () {
+      try { window.close(); } catch (e) {}
+    });
+  }
+  // 浏览器只允许脚本关闭由 window.open 打开的标签页；关不掉时别让用户卡在
+  // 「正在返回…」，给出明确文案和一个可点的关闭按钮。
+  function showManualClose(text, hintText) {
+    if (text) { msg.textContent = text; }
+    var hint = document.getElementById('qb-hint');
+    if (hint) {
+      if (hintText) { hint.textContent = hintText; }
+      hint.hidden = false;
+    }
+    if (closeBtn) { closeBtn.hidden = false; }
+  }
+
   if (!delivered) {
     // 没有 opener（被 noopener、移动端或用户手动打开）：结果没法自动回填，
-    // 至少把路径暂存下来，并给用户明确的下一步提示。
+    // 至少把路径暂存下来（localStorage 跨标签页可读，带时间戳，读取后即删），
+    // 并给用户明确的下一步提示。sessionStorage 同步写一份兼容旧版 picker。
+    var stored = JSON.stringify({ at: Date.now(), payload: payload });
+    try {
+      localStorage.setItem('qbPickLastResult', stored);
+    } catch (e) {}
     try {
       sessionStorage.setItem('qbPickLastResult', JSON.stringify(payload));
     } catch (e) {}
-    var hint = document.getElementById('qb-hint');
-    if (hint) { hint.hidden = false; }
-    msg.textContent = ok ? '已选择目录（未检测到应用窗口）' : '授权未完成';
+    showManualClose(ok ? '已选择目录（未检测到应用窗口）' : '授权未完成');
   } else {
     setTimeout(function () {
       try { window.close(); } catch (e) {}
+      // close() 被浏览器拒绝时脚本会继续在这里执行：等一小会儿确认页面还活着，
+      // 再切换到「可手动关闭」的提示与按钮。
+      setTimeout(function () {
+        try {
+          if (!document.hidden && !window.closed) {
+            showManualClose('已完成，可以直接关闭此标签页',
+              '结果已送达，本页不会再自动关闭。');
+          }
+        } catch (e) {}
+      }, 300);
     }, 80);
   }
 })();

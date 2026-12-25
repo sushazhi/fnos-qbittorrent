@@ -4,24 +4,15 @@
     "items": [
       {
         "type": "tips",
-        "helpText": "✨ <b>qBittorrent 版本升级</b>，请选择数据处理方式"
+        "helpText": "✨ <b>qBittorrent 版本升级</b>：升级将保留所有数据（种子、RSS订阅、配置及已下载的文件均保留）"
       },
       {
         "type": "tips",
         "helpText": "📋 <b>升级说明：</b><ul><li>升级前自动停止服务</li><li>升级后自动重启服务</li></ul>"
       },
       {
-        "type": "radio",
-        "field": "wizard_data_action",
-        "label": "数据保留选项",
-        "initValue": "keep",
-        "options": [
-          { "label": "保留所有数据（推荐）- 种子、RSS订阅、配置等", "value": "keep" },
-          { "label": "删除所有数据 - 从全新状态开始", "value": "delete" }
-        ],
-        "rules": [
-          { "required": true, "message": "请选择数据保留选项" }
-        ]
+        "type": "tips",
+        "helpText": "💾 <b>数据备份：</b>升级前会将配置、种子列表、RSS 订阅等自动备份到共享目录 @appshare/qbittorrent/.data_backup，已下载的文件始终保留在共享目录中"
       },
       {
         "type": "tips",

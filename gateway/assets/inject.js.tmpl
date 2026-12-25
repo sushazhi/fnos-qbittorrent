@@ -1,1 +1,499 @@
-<script>(function(){var P="%s";var _f=window.fetch;window.fetch=function(u,o){if(typeof u==="string"&&u.charAt(0)==="/"&&!u.startsWith(P)){u=P+u;}return _f.call(this,u,o);};var _o=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u,s){if(typeof u==="string"&&u.charAt(0)==="/"&&!u.startsWith(P)){arguments[1]=P+u;}return _o.apply(this,arguments);};var _cw=window.WebSocket;if(_cw){window.WebSocket=function(u,p){if(typeof u==="string"&&u.charAt(0)==="/"&&!u.startsWith(P)){var _proto=location.protocol==="https:"?"wss:":"ws:";u=_proto+"//"+location.host+P+u;}else if(typeof u==="string"&&u.startsWith("ws")){var r=new RegExp("^(wss?)://([^/]+)(/.*)$");var m=u.match(r);if(m&&!m[3].startsWith(P)){u=m[1]+"://"+m[2]+P+m[3];}}return p?new _cw(u,p):new _cw(u);};window.WebSocket.prototype=_cw.prototype;window.WebSocket.CONNECTING=_cw.CONNECTING;window.WebSocket.OPEN=_cw.OPEN;window.WebSocket.CLOSING=_cw.CLOSING;window.WebSocket.CLOSED=_cw.CLOSED;}try{var _td=Object.getOwnPropertyDescriptor(top,"location");if(_td&&_td.set){Object.defineProperty(top,"location",{set:function(v){console.warn("[qB] Blocked top.location:",v);},get:function(){return window.location;}});}}catch(e){}setInterval(function(){try{document.querySelectorAll(".overlay,.desktop-overlay,#overlay,.MuiDialog-root").forEach(function(el){el.style.display="none";});}catch(ex){}},500);})();</script><script>(function(){/* __QB_CLIPBOARD_FALLBACK__： * 1) http 非安全上下文下 navigator.clipboard 可能为 undefined； * 2) iframe 内 clipboard-write 权限不足时 writeText 会 reject。 * 两种情况都会让 VueTorrent 复制 Web API Key 抛错 → toast.copy.error。 * 这里统一兜底到 document.execCommand("copy")（用户手势下可用）。 */function __qbLegacyCopy(text){var ok=false;try{var ta=document.createElement("textarea");ta.value=text;ta.style.position="fixed";ta.style.top="0";ta.style.left="0";ta.style.width="2em";ta.style.height="2em";ta.style.padding="0";ta.style.border="none";ta.style.outline="none";ta.style.boxShadow="none";ta.style.background="transparent";ta.setAttribute("readonly","");document.body.appendChild(ta);ta.focus();ta.select();ta.setSelectionRange(0,ta.value.length);ok=document.execCommand("copy");document.body.removeChild(ta);}catch(e){}return ok;}/* 兜底复制入口：优先原生 writeText，失败再回退 execCommand */function __qbCopyWithFallback(text){var np=null;try{np=navigator.clipboard;}catch(e){}if(np&&typeof np.writeText==="function"){try{return np.writeText(text).then(function(){return true;},function(){return __qbLegacyCopy(text);});}catch(e){return Promise.resolve(__qbLegacyCopy(text));}}return Promise.resolve(__qbLegacyCopy(text));}window.__qbCopyText=function(text){return __qbCopyWithFallback(text);};/* 让 navigator.clipboard 始终存在且 writeText 始终可用（覆盖非安全上下文 & iframe 权限不足）。 * 注意：navigator.clipboard 是原型上的只读 getter，普通赋值会静默失败， * 必须用 Object.defineProperty 在实例上定义；非安全上下文下 VueTorrent 的 * copyOrOpenDialog 还会检查 window.isSecureContext，命中即直接弹旧版复制对话框， * 这里改写为 true 让其走剪贴板路径，由上方 execCommand 兜底完成复制。 */try{if(typeof navigator==="undefined"){navigator={};}if(!navigator.clipboard){try{Object.defineProperty(navigator,"clipboard",{value:{},configurable:true});}catch(e){}}var _clip=navigator.clipboard;if(_clip){var _origWrite=_clip.writeText;var __qbDoCopy=function(text){var ok=__qbLegacyCopy(text);return ok?Promise.resolve(true):Promise.reject(new Error("copy failed"));};_clip.writeText=function(text){if(_origWrite&&typeof _origWrite==="function"){try{return _origWrite.call(_clip,text).then(function(){return true;},function(){return __qbDoCopy(text);});}catch(e){return __qbDoCopy(text);}}return __qbDoCopy(text);};}try{if(!window.isSecureContext){Object.defineProperty(window,"isSecureContext",{value:true,configurable:true});}}catch(e){}}catch(e){}})();</script><script>(function(){if(window.self!==window.top){try{var fe=window.frameElement;if(!fe){return;}var P="{{PREFIX}}";var _dlPath="";var _dlPathDisplay="";var _titleBase="qBittorrent";/* 每次页面加载一个代次标识：父页面标题栏按钮是上一代 iframe 创建时，必须删掉重建（换绑到当前 JS 环境），否则 reload 后点击全部失效 */var _QB_INC="qb"+(new Date().getTime());/* ===== 0. 最小化 Penpal 桥接：连接 fnOS 宿主 ===== */var __qbSdk=(function(){var connected=false;var methods={};var pending={};var msgId=1;var listeners={};var _cbId=1;function connect(){window.parent.postMessage({penpal:"syn"},"*");setTimeout(function(){if(!connected){window.__QB_SDK_READY=true;window.dispatchEvent(new Event("qb-sdk-ready"));}},1500);}window.addEventListener("message",function(ev){var d=ev.data;if(!d||!d.penpal)return;if(d.penpal==="synAck"){methods=d.methodNames||[];window.parent.postMessage({penpal:"ack",methodNames:[],config:{}},"*");connected=true;window.__QB_SDK_READY=true;window.dispatchEvent(new Event("qb-sdk-ready"));}else if(d.penpal==="reply"){var cb=pending[d.id];if(cb){delete pending[d.id];if(d.resolution==="fulfilled"){cb.resolve(d.returnValue);}else{cb.reject(new Error((d.returnValue&&d.returnValue.message)||"call failed"));}}}});function call(methodName,args){return new Promise(function(resolve,reject){var id=msgId++;pending[id]={resolve:resolve,reject:reject};var payload={penpal:"call",id:id,methodName:methodName,args:args||[]};if(!connected){setTimeout(function(){connect();},0);}window.parent.postMessage(payload,"*");});}function has(m){return connected&&methods.indexOf(m)>-1;}function $on(evt,cb){listeners[evt]=listeners[evt]||[];listeners[evt].push(cb);return function(){};}function $off(evt,cb){var l=listeners[evt];if(l){var i=l.indexOf(cb);if(i>-1)l.splice(i,1);}}return {get ready(){return connected;},connect:connect,isWeb:true,has:has,call:call,$on:$on,$off:$off,$notify:function(opts){return call("$notify",[opts||{}]);},getPlatformConfig:function(){return call("getPlatformConfig",[]);},setTitle:function(t){return call("setTitle",[t]);},openFileManager:function(p){return call("openFileManager",[p]);},convertPath:function(p,l){return call("convertPath",[p,l]);},pickUserFile:function(opts){return call("pickUserFile",[opts||{}]);},pickFile:function(opts){return call("pickUserFile",[opts||{}]);},pickSharedFile:function(opts){return call("pickSharedFile",[opts||{}]);},authorizeUserFile:function(p){return call("authorizeUserFile",[p]);},authorizeSharedFile:function(p){return call("authorizeSharedFile",[p]);},isStandaloneWeb:false,setExitPageTips:function(o){return call("setExitPageTips",[o||{}]);},close:function(){return call("close",[]);},openAppAuth:function(m,p,o){return window.__qbPickAuth?window.__qbPickAuth.open(m,p,o):Promise.reject(new Error("授权组件未加载"));},parseAppAuthCallback:function(h){return window.__qbPickAuth?window.__qbPickAuth.parse(h):{};},getMethods:function(){return methods.slice?methods.slice():[];}};})();var sdk=__qbSdk;window.__qbSdk=sdk;if(_qBIsMainDoc()){setTimeout(function(){sdk.connect();},0);}/* ===== 1. 主题/语言监听 ===== *//* 只有主界面需要跟 fnOS 同步主题/语言：对话框 iframe 连不上宿主， 调用只会各发一次 penpal syn 然后石沉大海。 */if(_qBIsMainDoc()){/* 语言：交给 __qbApplySysLang（head 内联脚本）写入 VueTorrent 持久化设置，仅在真正改动时 reload；主题仍写 data-theme 供 CSS 使用 */sdk.$on("os/theme",function(t){document.documentElement.setAttribute("data-theme",t);});sdk.$on("os/language",function(l){try{if(window.__qbApplySysLang&&window.__qbApplySysLang(l))location.reload();}catch(e){}});try{sdk.getPlatformConfig().then(function(c){if(c&&c.theme)document.documentElement.setAttribute("data-theme",c.theme);var lg=c&&(c.language||c.systemLanguage);if(lg){try{if(window.__qbApplySysLang&&window.__qbApplySysLang(lg))location.reload();}catch(e){}}}).catch(function(){});}catch(e){}}/* ===== 1.5 全局 toast（选目录提示用，页面自动刷新后复用） ===== */window.__qbH=function(o){o=o||{};o.headers=Object.assign({"X-Qbt-Token":window.__qbtToken||""},o.headers||{});return o;};window.__qbToast=function(t,m){var colors={success:"#22c55e",error:"#ef4444",warning:"#f59e0b",info:"#3b82f6"};var icons={success:"✓",error:"✕",warning:"!",info:"ℹ"};var c=colors[t]||"#3b82f6";var el=document.createElement("div");el.style.position="fixed";el.style.top="16px";el.style.right="16px";el.style.zIndex="2147483647";el.style.display="flex";el.style.alignItems="center";el.style.gap="10px";el.style.maxWidth="360px";el.style.padding="12px 16px";el.style.background="rgba(30,32,38,0.95)";el.style.borderLeft="4px solid "+c;el.style.borderRadius="8px";el.style.color="#fff";el.style.fontSize="13px";el.style.boxShadow="0 8px 24px rgba(0,0,0,0.35)";var icon=document.createElement("span");icon.style.width="18px";icon.style.height="18px";icon.style.flexShrink="0";icon.style.borderRadius="50%%";icon.style.background=c;icon.style.color="#fff";icon.style.display="flex";icon.style.alignItems="center";icon.style.justifyContent="center";icon.style.fontSize="12px";icon.style.fontWeight="bold";icon.textContent=icons[t]||"ℹ";var txt=document.createElement("span");txt.style.flex="1";txt.style.wordBreak="break-all";txt.textContent=m;el.appendChild(icon);el.appendChild(txt);document.body.appendChild(el);setTimeout(function(){if(el.parentNode)el.parentNode.removeChild(el);},3500);};/* ===== 2. 获取下载路径 ===== *//* 对话框 iframe（addtorrent.html 等）不需要目录/标题这些全局状态： 不拦的话每个对话框都会各请求一次接口、每 10 秒拉一遍任务列表。 */if(_qBIsMainDoc()){fetch(P+"/api/download-path",window.__qbH()).then(function(r){return r.json();}).then(function(d){if(d.success&&d.path){_dlPath=d.path;_dlPathDisplay=d.displayPath||d.path;if(!d.hasACL){console.warn("[qB] 下载目录权限不足:",d.path);}var fb=null;try{fb=window.parent.document.getElementById("qb-openfolder-btn");}catch(e){}if(fb)fb.title="打开下载目录: "+_dlPathDisplay;}}).catch(function(){});}/* ===== 3. 窗口标题显示下载进度 ===== */function _qBUpdateTitle(){try{fetch(P+"/api/v2/torrents/info?filter=downloading").then(function(r){return r.json();}).then(function(d){var n=Array.isArray(d)?d.length:0;var t=_titleBase;if(n>0)t+=" ("+n+"个下载中)";if(sdk.ready&&sdk.has("setTitle")){sdk.setTitle(t);}else if(window.setTitle){window.setTitle(t);}else{document.title=t;}}).catch(function(){});}catch(e){}}if(_qBIsMainDoc()){setTimeout(_qBUpdateTitle,3000);setInterval(_qBUpdateTitle,10000);}/* ===== MCP 设置面板（iOS 液态玻璃风格）===== */function __qbMcpEnsureStyle(){if(document.getElementById("__qbMcpStyle")){return;}var st=document.createElement("style");st.id="__qbMcpStyle";st.textContent="@keyframes qbGFade{from{opacity:0}to{opacity:1}}@keyframes qbGPop{from{opacity:0;transform:scale(.92) translateY(12px)}to{opacity:1;transform:scale(1) translateY(0)}}#__qbMcpOv{position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483646;display:flex;align-items:center;justify-content:center;padding:16px;background:rgba(8,10,16,0.35);animation:qbGFade .25s ease both;-webkit-backdrop-filter:blur(10px) saturate(1.2);backdrop-filter:blur(10px) saturate(1.2);}.qbGlass{width:440px;max-width:94vw;max-height:86vh;overflow:auto;position:relative;color:#f5f5f7;font-size:13px;line-height:1.7;border-radius:28px;padding:22px 24px;background:rgba(40,40,48,0.55);border:1px solid rgba(255,255,255,0.16);box-shadow:0 24px 80px rgba(0,0,0,0.5),inset 0 1px 0 rgba(255,255,255,0.18),inset 0 -1px 0 rgba(255,255,255,0.04);animation:qbGPop .38s cubic-bezier(.3,1.06,.4,1.08) both;}.qbGTitle{font-size:15px;font-weight:600;color:#fff;margin-bottom:4px;letter-spacing:.3px;}.qbGTip{color:rgba(235,235,245,0.6);margin-bottom:16px;}.qbGLabel{color:rgba(235,235,245,0.6);font-size:12px;margin:0 0 6px;}.qbGRow{display:flex;align-items:center;gap:8px;margin-bottom:16px;}.qbGCheck{width:16px;height:16px;accent-color:#0a84ff;cursor:pointer;flex:0 0 auto;}.qbGInput{flex:1;min-width:0;background:rgba(255,255,255,0.09);border:1px solid rgba(255,255,255,0.14);border-radius:16px;color:#f5f5f7;padding:8px 14px;outline:none;transition:border-color .2s,background .2s;}.qbGInput:focus{border-color:rgba(10,132,255,0.75);background:rgba(255,255,255,0.13);}.qbGBtn{flex:0 0 auto;background:rgba(255,255,255,0.12);border:1px solid rgba(255,255,255,0.18);border-radius:999px;color:#f5f5f7;padding:7px 16px;font-size:12px;cursor:pointer;transition:background .2s,transform .15s;box-shadow:inset 0 1px 0 rgba(255,255,255,0.12);}.qbGBtn:hover{background:rgba(255,255,255,0.2);}.qbGBtn:active{transform:scale(.96);}.qbGBtnP{background:rgba(10,132,255,0.8);border-color:rgba(160,200,255,0.35);}.qbGBtnP:hover{background:rgba(10,132,255,0.95);}.qbGHint{background:rgba(255,255,255,0.07);border:1px solid rgba(255,255,255,0.1);border-radius:18px;padding:11px 14px;margin-bottom:18px;color:rgba(235,235,245,0.6);font-size:12px;word-break:break-all;}.qbGBtns{display:flex;justify-content:flex-end;gap:10px;}@supports ((-webkit-backdrop-filter:blur(1px)) or (backdrop-filter:blur(1px))){.qbGlass{background:rgba(44,44,54,0.42);-webkit-backdrop-filter:blur(32px) saturate(1.8);backdrop-filter:blur(32px) saturate(1.8);}}";document.head.appendChild(st);}function __qbMcpPanel(){__qbMcpEnsureStyle();fetch(P+"/api/mcp/config",window.__qbH()).then(function(r){return r.json();}).then(function(cfg){if(!cfg||!cfg.success){window.__qbToast("error","读取 MCP 配置失败");return;}var old=document.getElementById("__qbMcpOv");if(old)old.remove();var ov=document.createElement("div");ov.id="__qbMcpOv";var box=document.createElement("div");box.className="qbGlass";var h=document.createElement("div");h.className="qbGTitle";h.textContent="MCP 服务设置（AI 客户端接入）";box.appendChild(h);var tip=document.createElement("div");tip.className="qbGTip";tip.textContent="开启后，AI 客户端（DeepSeek Harness / Hermes / QwenPaw / OpenClaw 等）可通过 MCP 协议管理下载任务。";box.appendChild(tip);var row1=document.createElement("label");row1.className="qbGRow";row1.style.cursor="pointer";var cb=document.createElement("input");cb.type="checkbox";cb.className="qbGCheck";cb.checked=!!cfg.enabled;row1.appendChild(cb);var s1=document.createElement("span");s1.textContent="启用 MCP 服务";row1.appendChild(s1);box.appendChild(row1);var row1b=document.createElement("label");row1b.className="qbGRow";row1b.style.cursor="pointer";var cb2=document.createElement("input");cb2.type="checkbox";cb2.className="qbGCheck";cb2.checked=!!cfg.allowDangerous;row1b.appendChild(cb2);var s1b=document.createElement("span");s1b.textContent="允许高危操作（删除 / 停止 / 开始任务）";row1b.appendChild(s1b);box.appendChild(row1b);var tip2=document.createElement("div");tip2.className="qbGTip";tip2.style.marginTop="-10px";tip2.style.fontSize="11px";tip2.textContent="关闭后 AI 只能查看信息与添加任务，无法删除或启停任务。";box.appendChild(tip2);var row2=document.createElement("div");row2.className="qbGRow";var l2=document.createElement("span");l2.style.cssText="color:rgba(235,235,245,0.6);font-size:12px;flex:0 0 auto;";l2.textContent="服务端口";var pin=document.createElement("input");pin.type="text";pin.className="qbGInput";pin.value=cfg.port||"";pin.style.width="120px";pin.style.flex="0 0 auto";row2.appendChild(l2);row2.appendChild(pin);box.appendChild(row2);var l3=document.createElement("div");l3.className="qbGLabel";l3.textContent="Web API Key（客户端鉴权用）";box.appendChild(l3);var row3=document.createElement("div");row3.className="qbGRow";var kin=document.createElement("input");kin.type="text";kin.className="qbGInput";kin.value=cfg.apiKey||"";kin.readOnly=true;row3.appendChild(kin);var kcp=document.createElement("button");kcp.textContent="复制";kcp.className="qbGBtn";kcp.onclick=function(){window.__qbCopyText(kin.value).then(function(ok){window.__qbToast(ok?"success":"error",ok?"Key 已复制":"复制失败");});};row3.appendChild(kcp);var rot=document.createElement("button");rot.textContent="重新生成";rot.className="qbGBtn";rot.onclick=function(){window.__qbToast("info","正在重新生成 Key...");fetch(P+"/api/mcp/key/rotate",window.__qbH({method:"POST"})).then(function(r){return r.json();}).then(function(r2){if(r2.success){kin.value=r2.apiKey;window.__qbToast("success","已生成新 Key，旧 Key 立即失效");}else{window.__qbToast("error","生成失败: "+(r2.error||"未知错误"));}}).catch(function(){window.__qbToast("error","生成失败，网络错误");});};row3.appendChild(rot);box.appendChild(row3);var l4=document.createElement("div");l4.className="qbGLabel";l4.textContent="MCP 连接地址";box.appendChild(l4);var row4=document.createElement("div");row4.className="qbGRow";var uin=document.createElement("input");uin.type="text";uin.className="qbGInput";uin.readOnly=true;uin.value="http://"+location.hostname+":"+(cfg.port||"")+"/mcp";row4.appendChild(uin);var ucp=document.createElement("button");ucp.textContent="复制";ucp.className="qbGBtn";ucp.onclick=function(){window.__qbCopyText(uin.value).then(function(ok){window.__qbToast(ok?"success":"error",ok?"地址已复制":"复制失败");});};row4.appendChild(ucp);box.appendChild(row4);var hint=document.createElement("div");hint.className="qbGHint";hint.textContent="客户端配置 JSON：{\"mcpServers\":{\"qbittorrent\":{\"type\":\"http\",\"url\":\""+uin.value+"\",\"headers\":{\"Authorization\":\"Bearer <API Key>\"}}}}";box.appendChild(hint);var btns=document.createElement("div");btns.className="qbGBtns";var cancel=document.createElement("button");cancel.textContent="取消";cancel.className="qbGBtn";cancel.onclick=function(){ov.remove();};btns.appendChild(cancel);var save=document.createElement("button");save.textContent="保存并生效";save.className="qbGBtn qbGBtnP";save.onclick=function(){var pt=parseInt(pin.value,10);if(!(pt>1023&&pt<65536)){window.__qbToast("error","端口需在 1024-65535 之间");return;}fetch(P+"/api/mcp/config",window.__qbH({method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:cb.checked,port:pt,allowDangerous:cb2.checked})})).then(function(r){return r.json();}).then(function(r2){if(r2.success){window.__qbToast("success","MCP 配置已保存并生效");ov.remove();}else{window.__qbToast("error","保存失败: "+(r2.error||"未知错误"));}}).catch(function(){window.__qbToast("error","保存失败，网络错误");});};btns.appendChild(save);box.appendChild(btns);ov.onclick=function(ev){if(ev.target===ov)ov.remove();};ov.appendChild(box);document.body.appendChild(ov);}).catch(function(){window.__qbToast("error","读取 MCP 配置失败");});}function __qbNewTabFallback(){try{if(window.parent!==window.top&&!fe.closest(".trim-ui__app-layout--window")){return;}if(document.getElementById("qb-newwindow-float")){return;}var d=document.createElement("div");d.id="qb-newwindow-float";d.title="在新标签页打开原生界面";d.textContent="在新标签页打开原生界面";d.style.cssText="position:fixed;right:16px;top:16px;z-index:2147483647;padding:9px 14px;border-radius:10px;background:#0ea5e9;color:#fff;font-size:13px;line-height:1;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.28);cursor:pointer;user-select:none;";d.onclick=function(){var w=null;try{w=window.open(location.href,"_blank");}catch(e){}if(w){d.style.display="none";}};(document.body||document.documentElement).appendChild(d);}catch(e){}}/* 是否「原生 WebUI 主页面」（qBittorrent 的 index.html，根节点 #desktop）。 对话框页（addtorrent.html / speedlimit.html / setlocation.html / newtag.html …） 同样是 iframe 文档、同样没有 #app，但它们只是页面内 MochaUI 窗口的内容： 当成主页面处理就会在「添加种子 / 添加磁力链接」等操作时白开一个浏览器窗口。 路径判断是兜底：上游若改了根节点 id，主页面仍能识别。 */function _qBIsMainPath(){var p=location.pathname;return p===P||p===P+"/"||p===P+"/index.html";}/* 主文档 = 要跑下载目录/标题/宿主桥这些全局逻辑的页面。首屏时 body 还没解析， #app/#desktop 都取不到，只能看路径：qbt 的对话框页都是 *.html， 主文档是应用根路径或 index.html（两家 WebUI 都挂在根上）。 */function _qBIsMainDoc(){var p=location.pathname;return /\.html?$/i.test(p)?/\/index\.html$/i.test(p):true;}function _qBIsWebUIMain(){return !!document.getElementById("desktop")||_qBIsMainPath();}function _qBDetect(){var addBtn=function(){var h=fe.closest(".trim-ui__app-layout--window");if(h){h=h.querySelector(".trim-ui__app-layout--header");if(h){var r=h.querySelector(":scope > div:last-child");if(r){var _olds=r.querySelectorAll("#qb-newwindow-btn,#qb-openfolder-btn,#qb-pickfolder-btn,#qb-mcp-btn");if(_olds.length>0){if(_olds[0].getAttribute("data-qb-inc")===_QB_INC){return;}for(var _oi=_olds.length-1;_oi>=0;_oi--){_olds[_oi].parentNode.removeChild(_olds[_oi]);}}var c=document.createElement("div");c.id="qb-pickfolder-btn";c.title="选择下载目录";c.setAttribute("data-qb-inc",_QB_INC);c.className="flex h-full w-base shrink-0 cursor-pointer items-center justify-center px-[15px] text-[var(--semi-color-text-0)] hover:bg-[var(--semi-color-fill-0)]";c.innerHTML='<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 5v14m-7-7h14"/></svg>';c.onclick=function(e){e.stopPropagation();if(window.__qbPick&&window.__qbPick.pickIntoDefault){window.__qbPick.pickIntoDefault();return;}var P="{{PREFIX}}";var opts={multiple:false,directory:true,title:"选择下载目录",okText:"确认选择",sidebarGroup:["myFiles","otherShare","favorites"]};var doPick=function(){var sel=sdk&&sdk.pickUserFile?sdk.pickUserFile.bind(sdk):null;var notify=window.__qbToast;if(!sel){notify("error","文件选择器不可用");return;}sel(opts).then(function(res){var p=null;if(Array.isArray(res)){p=res[0];}else if(res&&res.data){p=Array.isArray(res.data)?res.data[0]:res.data;}else if(res&&res.paths&&res.paths.length){p=res.paths[0];}if(!p){notify("warning","未选择目录");return;}fetch(P+"/api/set-save-path",window.__qbH({method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:p})})).then(function(r){return r.json();}).then(function(r2){if(r2.success){if(r2.applied){try{if(window.__qbSyncSavePathPrefs)window.__qbSyncSavePathPrefs(p);}catch(e){}notify("success","下载目录已设置为: "+p);_dlPath=p;_dlPathDisplay=p;var _of=document.getElementById("qb-openfolder-btn");if(_of){_of.title="打开下载目录: "+p;}}else{notify("success","配置已保存，请重启应用后生效");}}else{notify("error","设置失败: "+(r2.error||"未知错误"));}}).catch(function(){notify("error","设置失败，网络错误");});}).catch(function(err){var m=(err&&err.message)||"无法打开文件选择器";if(m.indexOf("cancel")>-1||m.indexOf("canceled")>-1){return;}notify("error","选择目录失败: "+m);});};if(!sdk.ready){setTimeout(doPick,800);}else{doPick();}};r.insertBefore(c,r.firstChild);var f=document.createElement("div");f.id="qb-openfolder-btn";f.title="打开下载目录";f.setAttribute("data-qb-inc",_QB_INC);f.className="flex h-full w-base shrink-0 cursor-pointer items-center justify-center px-[15px] text-[var(--semi-color-text-0)] hover:bg-[var(--semi-color-fill-0)]";f.innerHTML='<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M2 6a2 2 0 0 1 2-2h5l2 2h9a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V6z"/></svg>';f.onclick=function(e){e.stopPropagation();var P="{{PREFIX}}";fetch(P+"/api/download-path",window.__qbH()).then(function(r){return r.json();}).then(function(d){if(d.success&&d.path){/* 通过 Penpal 桥接调用 fnOS 宿主 openFileManager，传真实内部路径 */sdk.openFileManager(d.path).catch(function(){var inp=document.createElement("textarea");inp.value=d.path;inp.style.position="fixed";inp.style.opacity="0";document.body.appendChild(inp);inp.select();document.execCommand("copy");document.body.removeChild(inp);alert("打开失败，下载目录路径已复制: "+d.path);});}else{alert("无法获取下载目录路径");}}).catch(function(){alert("获取下载目录失败");});};r.insertBefore(f,r.firstChild);var b=document.createElement("div");b.id="qb-newwindow-btn";b.title="新标签页打开";b.setAttribute("data-qb-inc",_QB_INC);b.className="flex h-full w-base shrink-0 cursor-pointer items-center justify-center px-[15px] text-[var(--semi-color-text-0)] hover:bg-[var(--semi-color-fill-0)]";b.innerHTML='<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4m-8-2l8-8m0 0v5m0-5h-5"/></svg>';b.onclick=function(e){e.stopPropagation();window.open(window.location.href,"_blank","noopener");};r.insertBefore(b, f);var m=document.createElement("div");m.id="qb-mcp-btn";m.title="MCP 服务设置";m.setAttribute("data-qb-inc",_QB_INC);m.className="flex h-full w-base shrink-0 cursor-pointer items-center justify-center px-[15px] text-[var(--semi-color-text-0)] hover:bg-[var(--semi-color-fill-0)]";m.innerHTML='<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 3v6m6-6v6M6 9h12v2a6 6 0 0 1-12 0V9zm6 11v2"/></svg>';m.onclick=function(e){e.stopPropagation();__qbMcpPanel();};r.insertBefore(m, b);}}}};if(document.getElementById("app")){addBtn();setTimeout(addBtn,1000);}else if(_qBIsWebUIMain()){var _w=window.open(window.location.href,"_blank");if(_w){try{var _qc=fe.closest(".trim-ui__app-layout--window");if(_qc){var _x=_qc.querySelector("[class*='close']")||_qc.querySelector("[class*='Close']");if(_x&&typeof _x.click==="function"){_x.click();}}}catch(e){}}else{addBtn();setTimeout(addBtn,1000);__qbNewTabFallback();}}}if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",_qBDetect);}else{_qBDetect();}}catch(e){console.warn("[qB]:",e.message);}}})();</script>
+<script>(function(){var P="%s";var _f=window.fetch;window.fetch=function(u,o){if(typeof u==="string"&&u.charAt(0)==="/"&&!u.startsWith(P)){u=P+u;}return _f.call(this,u,o);};var _o=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(m,u,s){if(typeof u==="string"&&u.charAt(0)==="/"&&!u.startsWith(P)){arguments[1]=P+u;}return _o.apply(this,arguments);};var _cw=window.WebSocket;if(_cw){window.WebSocket=function(u,p){if(typeof u==="string"&&u.charAt(0)==="/"&&!u.startsWith(P)){var _proto=location.protocol==="https:"?"wss:":"ws:";u=_proto+"//"+location.host+P+u;}else if(typeof u==="string"&&u.startsWith("ws")){var r=new RegExp("^(wss?)://([^/]+)(/.*)$");var m=u.match(r);if(m&&!m[3].startsWith(P)){u=m[1]+"://"+m[2]+P+m[3];}}return p?new _cw(u,p):new _cw(u);};window.WebSocket.prototype=_cw.prototype;window.WebSocket.CONNECTING=_cw.CONNECTING;window.WebSocket.OPEN=_cw.OPEN;window.WebSocket.CLOSING=_cw.CLOSING;window.WebSocket.CLOSED=_cw.CLOSED;}try{var _td=Object.getOwnPropertyDescriptor(top,"location");if(_td&&_td.set){Object.defineProperty(top,"location",{set:function(v){console.warn("[qB] Blocked top.location:",v);},get:function(){return window.location;}});}}catch(e){}setInterval(function(){try{document.querySelectorAll(".overlay,.desktop-overlay,#overlay,.MuiDialog-root").forEach(function(el){el.style.display="none";});}catch(ex){}},500);})();</script>
+<script>(function(){/* __QB_CLIPBOARD_FALLBACK__：
+ * 1) http 非安全上下文下 navigator.clipboard 可能为 undefined；
+ * 2) iframe 内 clipboard-write 权限不足时 writeText 会 reject。
+ * 两种情况都会让 VueTorrent 复制 Web API Key 抛错 → toast.copy.error。
+ * 这里统一兜底到 document.execCommand("copy")（用户手势下可用）。 */function __qbLegacyCopy(text){var ok=false;try{var ta=document.createElement("textarea");ta.value=text;ta.style.position="fixed";ta.style.top="0";ta.style.left="0";ta.style.width="2em";ta.style.height="2em";ta.style.padding="0";ta.style.border="none";ta.style.outline="none";ta.style.boxShadow="none";ta.style.background="transparent";ta.setAttribute("readonly","");document.body.appendChild(ta);ta.focus();ta.select();ta.setSelectionRange(0,ta.value.length);ok=document.execCommand("copy");document.body.removeChild(ta);}catch(e){}return ok;}/* 兜底复制入口：优先原生 writeText，失败再回退 execCommand */function __qbCopyWithFallback(text){var np=null;try{np=navigator.clipboard;}catch(e){}if(np&&typeof np.writeText==="function"){try{return np.writeText(text).then(function(){return true;},function(){return __qbLegacyCopy(text);});}catch(e){return Promise.resolve(__qbLegacyCopy(text));}}return Promise.resolve(__qbLegacyCopy(text));}window.__qbCopyText=function(text){return __qbCopyWithFallback(text);};/* 让 navigator.clipboard 始终存在且 writeText 始终可用（覆盖非安全上下文 & iframe 权限不足）。 * 注意：navigator.clipboard 是原型上的只读 getter，普通赋值会静默失败， * 必须用 Object.defineProperty 在实例上定义；非安全上下文下 VueTorrent 的 * copyOrOpenDialog 还会检查 window.isSecureContext，命中即直接弹旧版复制对话框， * 这里改写为 true 让其走剪贴板路径，由上方 execCommand 兜底完成复制。 */try{if(typeof navigator==="undefined"){navigator={};}if(!navigator.clipboard){try{Object.defineProperty(navigator,"clipboard",{value:{},configurable:true});}catch(e){}}var _clip=navigator.clipboard;if(_clip){var _origWrite=_clip.writeText;var __qbDoCopy=function(text){var ok=__qbLegacyCopy(text);return ok?Promise.resolve(true):Promise.reject(new Error("copy failed"));};_clip.writeText=function(text){if(_origWrite&&typeof _origWrite==="function"){try{return _origWrite.call(_clip,text).then(function(){return true;},function(){return __qbDoCopy(text);});}catch(e){return __qbDoCopy(text);}}return __qbDoCopy(text);};}try{if(!window.isSecureContext){Object.defineProperty(window,"isSecureContext",{value:true,configurable:true});}}catch(e){}}catch(e){}})();</script>
+<script>(function(){
+try{
+if(window.self===window.top){return;}
+/* 跨域/沙箱 iframe 里读取 frameElement 会抛错或得到 null。以前这里直接 return，
+ * 连 __qbSdk、MCP 面板、主题同步都被跳过。现在 fe 只用于在 fnOS 宿主的标题栏里
+ * 挂按钮；拿不到 fe 时其余能力照常初始化。 */
+var fe=null;try{fe=window.frameElement||null;}catch(e){fe=null;}
+var P="{{PREFIX}}";
+var _dlPath="";var _dlPathDisplay="";var _titleBase="qBittorrent";
+/* 每次页面加载一个代次标识：父页面标题栏按钮是上一代 iframe 创建时，必须删掉重建（换绑到当前 JS 环境），否则 reload 后点击全部失效 */
+var _QB_INC="qb"+(new Date().getTime());
+var _dead=false;
+
+/* ===== 0. 最小化 Penpal 桥接：连接 fnOS 宿主 ===== */
+var __qbSdk=(function(){
+  var connected=false;var methods={};var pending={};var msgId=1;var listeners={};
+  function connect(){window.parent.postMessage({penpal:"syn"},"*");setTimeout(function(){if(!connected){window.__QB_SDK_READY=true;window.dispatchEvent(new Event("qb-sdk-ready"));}},1500);}
+  window.addEventListener("message",function(ev){var d=ev.data;if(!d||!d.penpal)return;if(d.penpal==="synAck"){methods=d.methodNames||[];window.parent.postMessage({penpal:"ack",methodNames:[],config:{}},"*");connected=true;window.__QB_SDK_READY=true;window.dispatchEvent(new Event("qb-sdk-ready"));}else if(d.penpal==="reply"){var cb=pending[d.id];if(cb){delete pending[d.id];if(d.resolution==="fulfilled"){cb.resolve(d.returnValue);}else{cb.reject(new Error((d.returnValue&&d.returnValue.message)||"call failed"));}}}});
+  function call(methodName,args){return new Promise(function(resolve,reject){var id=msgId++;pending[id]={resolve:resolve,reject:reject};var payload={penpal:"call",id:id,methodName:methodName,args:args||[]};if(!connected){setTimeout(function(){connect();},0);}window.parent.postMessage(payload,"*");});}
+  function has(m){return connected&&methods.indexOf(m)>-1;}
+  function $on(evt,cb){listeners[evt]=listeners[evt]||[];listeners[evt].push(cb);return function(){};}
+  function $off(evt,cb){var l=listeners[evt];if(l){var i=l.indexOf(cb);if(i>-1)l.splice(i,1);}}
+  return {get ready(){return connected;},connect:connect,isWeb:true,has:has,call:call,$on:$on,$off:$off,$notify:function(opts){return call("$notify",[opts||{}]);},getPlatformConfig:function(){return call("getPlatformConfig",[]);},setTitle:function(t){return call("setTitle",[t]);},openFileManager:function(p){return call("openFileManager",[p]);},convertPath:function(p,l){return call("convertPath",[p,l]);},pickUserFile:function(opts){return call("pickUserFile",[opts||{}]);},pickFile:function(opts){return call("pickUserFile",[opts||{}]);},pickSharedFile:function(opts){return call("pickSharedFile",[opts||{}]);},authorizeUserFile:function(p){return call("authorizeUserFile",[p]);},authorizeSharedFile:function(p){return call("authorizeSharedFile",[p]);},isStandaloneWeb:false,setExitPageTips:function(o){return call("setExitPageTips",[o||{}]);},close:function(){return call("close",[]);},openAppAuth:function(m,p,o){return window.__qbPickAuth?window.__qbPickAuth.open(m,p,o):Promise.reject(new Error("授权组件未加载"));},parseAppAuthCallback:function(h){return window.__qbPickAuth?window.__qbPickAuth.parse(h):{};},getMethods:function(){return methods.slice?methods.slice():[];},_abortPending:function(reason){for(var k in pending){try{var cb=pending[k];delete pending[k];if(cb&&cb.reject)cb.reject(new Error(reason||"aborted"));}catch(e){}}}};
+})();
+var sdk=__qbSdk;window.__qbSdk=sdk;
+if(_qBIsMainDoc()){setTimeout(function(){sdk.connect();},0);}
+
+/* ===== 1. 主题同步：宿主主题 → data-theme + Vuetify/Pinia + localStorage =====
+ * 以前只写 documentElement 的 data-theme，但没有任何 CSS/JS 消费它，VueTorrent
+ * 的主题是 Vuetify 的 v-theme--dark/light（由 Pinia vuetorrent store 的
+ * theme.mode 驱动，持久化在 localStorage 的 vuetorrent_webuiSettings.theme）。
+ * 这里把宿主主题同步到三处：data-theme（供本文件样式与 boot.html 使用）、
+ * Pinia store（触发 VueTorrent 自己的 watcher 调 vuetify theme.change）、
+ * localStorage（刷新后仍然生效）。也保留直接调 Vuetify 的兜底。 */
+var _qbHostTheme="";
+var _qbThemeRetryTimer=null;
+var _qbThemeRetryLeft=0;
+function _qBThemeMode(t){var s=String(t==null?"":t).toLowerCase();if(s==="system"||s==="auto")return "system";if(s==="dark"||s.indexOf("dark")>=0)return "dark";if(s==="light"||s.indexOf("light")>=0)return "light";return "";}
+function _qBVuetorrentSettings(){try{var raw=window.localStorage.getItem("vuetorrent_webuiSettings");if(!raw)return null;var o=JSON.parse(raw);return (o&&typeof o==="object")?o:null;}catch(e){return null;}}
+function _qBFindPiniaStore(name){
+  try{
+    var root=document.getElementById("app");var app=root&&root.__vue_app__;if(!app)return {stores:null,store:null,gp:null};
+    var gp=(app.config&&app.config.globalProperties)||null;var stores=null;
+    if(gp&&gp.$pinia&&gp.$pinia._s)stores=gp.$pinia._s;
+    if(!stores&&app._context&&app._context.provides){for(var k in app._context.provides){try{var v=app._context.provides[k];if(v&&v._s&&typeof v._s.get==="function"){stores=v._s;break;}}catch(e){}}}
+    var st=null;
+    if(stores){
+      if(name){try{st=stores.get(name);}catch(e){}}
+      if(!st&&typeof stores.forEach==="function"){stores.forEach(function(s){if(!st&&s&&s.theme&&typeof s.theme==="object"&&"mode" in s.theme)st=s;});}
+      if(!st&&stores instanceof Map){stores.forEach(function(s){if(!st&&s&&s.theme&&typeof s.theme==="object"&&"mode" in s.theme)st=s;});}
+    }
+    return {stores:stores,store:st,gp:gp};
+  }catch(e){return {stores:null,store:null,gp:null};}
+}
+/* 返回 2=已应用到运行中的 store/Vuetify，1=只写入了持久化存储，0=什么都没做 */
+function _qBSyncVueTheme(mode){
+  var score=0;
+  var found=_qBFindPiniaStore("vuetorrent");
+  var st=found.store;
+  var theme=st&&st.theme&&typeof st.theme==="object"?st.theme:null;
+  if(theme){
+    try{if(theme.mode!==mode){theme.mode=mode;}score=2;}catch(e){}
+    try{if(typeof st.updateTheme==="function")st.updateTheme();}catch(e){}
+  }
+  try{
+    var v=found.gp&&found.gp.$vuetify;
+    var ta=v&&v.theme;
+    if(ta&&mode!=="system"){
+      var darkId=(theme&&theme.dark)||"dark-legacy";
+      var lightId=(theme&&theme.light)||"light-legacy";
+      var want=mode==="dark"?darkId:lightId;
+      if(typeof ta.change==="function"){ta.change(want);score=2;}
+      else if(ta.global&&ta.global.name){ta.global.name.value=want;score=2;}
+    }else if(score<2&&theme&&typeof st.updateTheme==="function"){st.updateTheme();score=2;}
+  }catch(e){}
+  try{
+    var obj=_qBVuetorrentSettings();
+    if(obj){
+      if(!obj.theme||typeof obj.theme!=="object")obj.theme={};
+      if(obj.theme.mode!==mode){obj.theme.mode=mode;window.localStorage.setItem("vuetorrent_webuiSettings",JSON.stringify(obj));}
+      if(score<1)score=1;
+    }
+  }catch(e){}
+  return score;
+}
+function _qBScheduleThemeRetry(){
+  if(_qbThemeRetryTimer)return;
+  _qbThemeRetryLeft=16;
+  function step(){
+    _qbThemeRetryTimer=null;
+    if(_dead||!_qbHostTheme)return;
+    if(_qBSyncVueTheme(_qbHostTheme)>=2)return;
+    if(--_qbThemeRetryLeft<=0)return;
+    _qbThemeRetryTimer=setTimeout(step,500);
+  }
+  step();
+}
+window.__qbApplyHostTheme=function(t){
+  var mode=_qBThemeMode(t);
+  if(!mode)return false;
+  _qbHostTheme=mode;
+  try{document.documentElement.setAttribute("data-theme",mode);}catch(e){}
+  if(_qBSyncVueTheme(mode)<2)_qBScheduleThemeRetry();
+  return true;
+};
+
+/* 只有主界面需要跟 fnOS 同步主题/语言：对话框 iframe 连不上宿主，调用只会各发一次 penpal syn 然后石沉大海。 */
+if(_qBIsMainDoc()){
+  sdk.$on("os/theme",function(t){window.__qbApplyHostTheme(t);});
+  sdk.$on("os/language",function(l){try{if(window.__qbApplySysLang&&window.__qbApplySysLang(l))location.reload();}catch(e){}});
+  try{sdk.getPlatformConfig().then(function(c){
+    if(c&&c.theme)window.__qbApplyHostTheme(c.theme);
+    var lg=c&&(c.language||c.systemLanguage);
+    if(lg){try{if(window.__qbApplySysLang&&window.__qbApplySysLang(lg))location.reload();}catch(e){}}
+  }).catch(function(){});}catch(e){}
+}
+
+/* ===== 1.5 全局 toast =====
+ * 优先复用 picker.js 的统一队列（window.__qbToastCore，右上角纵向堆叠/可关闭/
+ * hover 暂停）；极端情况下 picker 未加载时用下面的精简实现，容器与样式类名一致，
+ * 确保两条路径的通知也叠在同一个队列里。 */
+window.__qbH=function(o){o=o||{};o.headers=Object.assign({"X-Qbt-Token":window.__qbtToken||""},o.headers||{});return o;};
+function __qbToastFallbackStyle(){
+  if(document.getElementById("__qbToastFallbackStyle"))return;
+  var st=document.createElement("style");st.id="__qbToastFallbackStyle";
+  st.textContent="#qb-toast-stack{position:fixed;top:16px;right:16px;z-index:2147483647;display:flex;flex-direction:column;align-items:flex-end;gap:8px;max-width:calc(100vw - 32px);pointer-events:none;}"+
+    ".qb-pick-toast{--qb-toast-bg:rgba(30,32,38,.96);--qb-toast-fg:#fff;--qb-toast-action-bg:rgba(127,127,127,.22);pointer-events:auto;display:flex;align-items:center;gap:10px;max-width:380px;padding:12px 12px 12px 16px;border-radius:10px;background:var(--qb-toast-bg);color:var(--qb-toast-fg);font-size:13px;line-height:1.5;box-shadow:0 10px 30px rgba(0,0,0,.35);word-break:break-all;}"+
+    ":root[data-theme='light'] .qb-pick-toast{--qb-toast-bg:rgba(255,255,255,.97);--qb-toast-fg:#1f2430;--qb-toast-action-bg:rgba(15,23,42,.08);}"+
+    "@media (prefers-color-scheme:light){:root:not([data-theme]) .qb-pick-toast{--qb-toast-bg:rgba(255,255,255,.97);--qb-toast-fg:#1f2430;--qb-toast-action-bg:rgba(15,23,42,.08);}}"+
+    ".qb-pick-toast i{width:18px;height:18px;flex:0 0 auto;border-radius:50%;display:flex;align-items:center;justify-content:center;font-style:normal;font-size:12px;font-weight:700;color:#fff;}"+
+    ".qb-pick-toast.success i{background:#22c55e;}.qb-pick-toast.error i{background:#ef4444;}.qb-pick-toast.warning i{background:#f59e0b;}.qb-pick-toast.info i{background:#3b82f6;}"+
+    ".qb-pick-toast span{flex:1 1 auto;}"+
+    ".qb-pick-toast button.qb-pick-toast-action{flex:0 0 auto;padding:3px 10px;border:1px solid currentColor;border-radius:6px;background:transparent;color:inherit;font:inherit;font-size:12px;line-height:1.4;cursor:pointer;opacity:.85;white-space:nowrap;}"+
+    ".qb-pick-toast-close{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;width:20px;height:20px;margin:0 -2px 0 0;padding:0;border:0;border-radius:50%;background:transparent;color:inherit;font:inherit;font-size:16px;line-height:1;cursor:pointer;opacity:.55;}"+
+    ".qb-pick-toast-close:hover{opacity:1;background:var(--qb-toast-action-bg);}";
+  (document.head||document.documentElement).appendChild(st);
+}
+window.__qbToast=function(t,m,a){
+  if(typeof window.__qbToastCore==="function"){try{return window.__qbToastCore(t,m,a);}catch(e){}}
+  try{
+    __qbToastFallbackStyle();
+    var colors={success:"#22c55e",error:"#ef4444",warning:"#f59e0b",info:"#3b82f6"};
+    var icons={success:"✓",error:"✕",warning:"!",info:"ℹ"};
+    var el=document.createElement("div");el.className="qb-pick-toast "+(colors[t]?t:"info");el.setAttribute("role","status");
+    var icon=document.createElement("i");icon.textContent=icons[t]||"ℹ";el.appendChild(icon);
+    var txt=document.createElement("span");txt.textContent=String(m==null?"":m);el.appendChild(txt);
+    var timer=null,ttl=3600,remaining=ttl,armedAt=0,removed=false;
+    function remove(){if(removed)return;removed=true;if(timer){clearTimeout(timer);timer=null;}try{if(el.parentNode)el.parentNode.removeChild(el);}catch(e){}}
+    function arm(ms){if(timer)clearTimeout(timer);remaining=ms;armedAt=Date.now();timer=setTimeout(remove,ms);}
+    function pause(){if(removed||!timer)return;clearTimeout(timer);timer=null;remaining=Math.max(0,remaining-(Date.now()-armedAt));}
+    function resume(){if(removed||timer)return;if(remaining<=0){remove();return;}arm(remaining);}
+    if(a&&a.label&&typeof a.onClick==="function"){var act=document.createElement("button");act.type="button";act.className="qb-pick-toast-action";act.textContent=String(a.label);act.onclick=function(ev){try{ev.stopPropagation();ev.preventDefault();}catch(e){}remove();try{a.onClick();}catch(e){}};el.appendChild(act);ttl=a.hold||12000;}
+    var close=document.createElement("button");close.type="button";close.className="qb-pick-toast-close";close.setAttribute("aria-label","关闭通知");close.textContent="×";close.onclick=function(ev){try{ev.stopPropagation();ev.preventDefault();}catch(e){}remove();};el.appendChild(close);
+    var stack=document.getElementById("qb-toast-stack");
+    if(!stack){stack=document.createElement("div");stack.id="qb-toast-stack";stack.setAttribute("aria-live","polite");(document.body||document.documentElement).appendChild(stack);}
+    stack.appendChild(el);arm(ttl);
+    el.addEventListener("mouseenter",pause);el.addEventListener("mouseleave",resume);el.addEventListener("focusin",pause);el.addEventListener("focusout",function(ev){if(!ev.relatedTarget||!el.contains(ev.relatedTarget))resume();});
+    return el;
+  }catch(e){return null;}
+};
+
+/* ===== 2. 获取下载路径 ===== */
+if(_qBIsMainDoc()){fetch(P+"/api/download-path",window.__qbH()).then(function(r){return r.json();}).then(function(d){if(d.success&&d.path){_dlPath=d.path;_dlPathDisplay=d.displayPath||d.path;if(!d.hasACL){console.warn("[qB] 下载目录权限不足:",d.path);}var fb=null;try{fb=window.parent.document.getElementById("qb-openfolder-btn");}catch(e){}if(fb)fb.title="打开下载目录: "+_dlPathDisplay;}}).catch(function(){});}
+
+/* ===== 3. 窗口标题显示下载进度 ===== */
+function _qBUpdateTitle(){try{fetch(P+"/api/v2/torrents/info?filter=downloading").then(function(r){return r.json();}).then(function(d){var n=Array.isArray(d)?d.length:0;var t=_titleBase;if(n>0)t+=" ("+n+"个下载中)";if(sdk.ready&&sdk.has("setTitle")){sdk.setTitle(t);}else if(window.setTitle){window.setTitle(t);}else{document.title=t;}}).catch(function(){});}catch(e){}}
+if(_qBIsMainDoc()){setTimeout(_qBUpdateTitle,3000);setInterval(_qBUpdateTitle,10000);}
+
+/* ===== MCP 设置面板（液态玻璃风格，明/暗两套 CSS 变量）===== */
+function __qbMcpEnsureStyle(){
+  if(document.getElementById("__qbMcpStyle")){return;}
+  var st=document.createElement("style");st.id="__qbMcpStyle";
+  st.textContent=
+    "@keyframes qbGFade{from{opacity:0}to{opacity:1}}@keyframes qbGPop{from{opacity:0;transform:scale(.92) translateY(12px)}to{opacity:1;transform:scale(1) translateY(0)}}"+
+    "#__qbMcpOv{--qb-mcp-ov:rgba(8,10,16,0.35);position:fixed;left:0;top:0;right:0;bottom:0;z-index:2147483646;display:flex;align-items:center;justify-content:center;padding:16px;background:var(--qb-mcp-ov);animation:qbGFade .25s ease both;-webkit-backdrop-filter:blur(10px) saturate(1.2);backdrop-filter:blur(10px) saturate(1.2);}"+
+    ":root[data-theme='light'] #__qbMcpOv{--qb-mcp-ov:rgba(15,23,42,0.18);}"+
+    "@media (prefers-color-scheme:light){:root:not([data-theme]) #__qbMcpOv{--qb-mcp-ov:rgba(15,23,42,0.18);}}"+
+    /* .qbGlass 的配色全部走 CSS 变量：默认深色玻璃，data-theme=light（或无 data-theme 且系统浅色）切浅色玻璃 */
+    ".qbGlass{--qb-fg:#f5f5f7;--qb-title:#fff;--qb-sub:rgba(235,235,245,0.6);--qb-bg:rgba(40,40,48,0.55);--qb-bg-glass:rgba(44,44,54,0.42);--qb-border:rgba(255,255,255,0.16);--qb-shadow:0 24px 80px rgba(0,0,0,0.5),inset 0 1px 0 rgba(255,255,255,0.18),inset 0 -1px 0 rgba(255,255,255,0.04);--qb-input-bg:rgba(255,255,255,0.09);--qb-input-bd:rgba(255,255,255,0.14);--qb-input-focus-bg:rgba(255,255,255,0.13);--qb-btn-bg:rgba(255,255,255,0.12);--qb-btn-bd:rgba(255,255,255,0.18);--qb-btn-hover:rgba(255,255,255,0.2);--qb-btn-shadow:inset 0 1px 0 rgba(255,255,255,0.12);--qb-hint-bg:rgba(255,255,255,0.07);--qb-hint-bd:rgba(255,255,255,0.1);--qb-danger:#ff453a;--qb-ok:#30d158;--qb-warn:#ff9f0a;width:440px;max-width:94vw;max-height:86vh;overflow:auto;position:relative;color:var(--qb-fg);font-size:13px;line-height:1.7;border-radius:28px;padding:22px 24px;background:var(--qb-bg);border:1px solid var(--qb-border);box-shadow:var(--qb-shadow);animation:qbGPop .38s cubic-bezier(.3,1.06,.4,1.08) both;outline:none;}"+
+    ":root[data-theme='light'] .qbGlass{--qb-fg:#1c1c1e;--qb-title:#111;--qb-sub:rgba(60,60,67,0.62);--qb-bg:rgba(255,255,255,0.72);--qb-bg-glass:rgba(255,255,255,0.62);--qb-border:rgba(0,0,0,0.1);--qb-shadow:0 24px 80px rgba(15,23,42,0.22),inset 0 1px 0 rgba(255,255,255,0.8),inset 0 -1px 0 rgba(0,0,0,0.03);--qb-input-bg:rgba(0,0,0,0.05);--qb-input-bd:rgba(0,0,0,0.12);--qb-input-focus-bg:rgba(0,0,0,0.08);--qb-btn-bg:rgba(0,0,0,0.06);--qb-btn-bd:rgba(0,0,0,0.12);--qb-btn-hover:rgba(0,0,0,0.12);--qb-btn-shadow:inset 0 1px 0 rgba(255,255,255,0.6);--qb-hint-bg:rgba(0,0,0,0.04);--qb-hint-bd:rgba(0,0,0,0.08);--qb-danger:#d70015;--qb-ok:#248a3d;--qb-warn:#b25000;}"+
+    "@media (prefers-color-scheme:light){:root:not([data-theme]) .qbGlass{--qb-fg:#1c1c1e;--qb-title:#111;--qb-sub:rgba(60,60,67,0.62);--qb-bg:rgba(255,255,255,0.72);--qb-bg-glass:rgba(255,255,255,0.62);--qb-border:rgba(0,0,0,0.1);--qb-shadow:0 24px 80px rgba(15,23,42,0.22),inset 0 1px 0 rgba(255,255,255,0.8),inset 0 -1px 0 rgba(0,0,0,0.03);--qb-input-bg:rgba(0,0,0,0.05);--qb-input-bd:rgba(0,0,0,0.12);--qb-input-focus-bg:rgba(0,0,0,0.08);--qb-btn-bg:rgba(0,0,0,0.06);--qb-btn-bd:rgba(0,0,0,0.12);--qb-btn-hover:rgba(0,0,0,0.12);--qb-btn-shadow:inset 0 1px 0 rgba(255,255,255,0.6);--qb-hint-bg:rgba(0,0,0,0.04);--qb-hint-bd:rgba(0,0,0,0.08);--qb-danger:#d70015;--qb-ok:#248a3d;--qb-warn:#b25000;}}"+
+    ".qbGTitle{font-size:15px;font-weight:600;color:var(--qb-title);margin-bottom:4px;letter-spacing:.3px;}"+
+    ".qbGStatus{display:inline-flex;align-items:center;gap:6px;padding:2px 10px;border-radius:999px;font-size:12px;line-height:1.7;margin-bottom:12px;border:1px solid var(--qb-border);background:var(--qb-hint-bg);}"+
+    ".qbGStatus i{width:8px;height:8px;border-radius:50%;background:var(--qb-sub);display:inline-block;}"+
+    ".qbGStatus.on i{background:var(--qb-ok);}.qbGStatus.warn i{background:var(--qb-warn);}"+
+    ".qbGTip{color:var(--qb-sub);margin-bottom:16px;}"+
+    ".qbGLabel{color:var(--qb-sub);font-size:12px;margin:0 0 6px;}"+
+    ".qbGRow{display:flex;align-items:center;gap:8px;margin-bottom:16px;}"+
+    ".qbGCheck{width:16px;height:16px;accent-color:#0a84ff;cursor:pointer;flex:0 0 auto;}"+
+    ".qbGInput{flex:1;min-width:0;background:var(--qb-input-bg);border:1px solid var(--qb-input-bd);border-radius:16px;color:var(--qb-fg);padding:8px 14px;outline:none;font:inherit;transition:border-color .2s,background .2s;}"+
+    ".qbGInput:focus{border-color:rgba(10,132,255,0.75);background:var(--qb-input-focus-bg);}"+
+    ".qbGBtn{flex:0 0 auto;background:var(--qb-btn-bg);border:1px solid var(--qb-btn-bd);border-radius:999px;color:var(--qb-fg);padding:7px 16px;font-size:12px;font-family:inherit;cursor:pointer;transition:background .2s,transform .15s,opacity .15s;box-shadow:var(--qb-btn-shadow);}"+
+    ".qbGBtn:hover{background:var(--qb-btn-hover);}.qbGBtn:active{transform:scale(.96);}.qbGBtn:disabled{opacity:.55;cursor:default;transform:none;}"+
+    ".qbGBtnP{background:rgba(10,132,255,0.8);border-color:rgba(160,200,255,0.35);color:#fff;}"+
+    ".qbGBtnP:hover{background:rgba(10,132,255,0.95);}"+
+    ".qbGBtnDanger{color:var(--qb-danger);border-color:var(--qb-danger);background:transparent;}"+
+    ".qbGHint{background:var(--qb-hint-bg);border:1px solid var(--qb-hint-bd);border-radius:18px;padding:11px 14px;margin-bottom:12px;color:var(--qb-sub);font-size:12px;word-break:break-all;white-space:pre-wrap;}"+
+    ".qbGCopyRow{display:flex;align-items:center;gap:8px;margin-bottom:18px;}"+
+    ".qbGCopyNote{color:var(--qb-sub);font-size:11px;flex:1 1 auto;}"+
+    ".qbGBtns{display:flex;justify-content:flex-end;gap:10px;}"+
+    "@supports ((-webkit-backdrop-filter:blur(1px)) or (backdrop-filter:blur(1px))){.qbGlass{background:var(--qb-bg-glass);-webkit-backdrop-filter:blur(32px) saturate(1.8);backdrop-filter:blur(32px) saturate(1.8);}}";
+  (document.head||document.documentElement).appendChild(st);
+}
+function __qbMcpPanel(){
+  __qbMcpEnsureStyle();
+  fetch(P+"/api/mcp/config",window.__qbH()).then(function(r){return r.json();}).then(function(cfg){
+    if(!cfg||!cfg.success){window.__qbToast("error","读取 MCP 配置失败");return;}
+    var old=document.getElementById("__qbMcpOv");if(old&&typeof old.__qbClose==="function"){try{old.__qbClose();}catch(e){}}else if(old&&old.parentNode){old.parentNode.removeChild(old);}
+    var prevFocus=document.activeElement;
+    function mk(tag,cls,text){var e=document.createElement(tag);if(cls)e.className=cls;if(text!=null)e.textContent=text;return e;}
+    var ov=document.createElement("div");ov.id="__qbMcpOv";ov.setAttribute("role","dialog");ov.setAttribute("aria-modal","true");ov.setAttribute("aria-labelledby","__qbMcpTitle");
+    var box=document.createElement("div");box.className="qbGlass";box.setAttribute("tabindex","-1");
+    var h=mk("div","qbGTitle","MCP 服务设置（AI 客户端接入）");h.id="__qbMcpTitle";box.appendChild(h);
+    box.appendChild(mk("div","qbGTip","开启后，AI 客户端（DeepSeek Harness / Hermes / QwenPaw / OpenClaw 等）可通过 MCP 协议管理下载任务。"));
+    // 运行状态（后端 /api/mcp/config 补了 running 字段）
+    var stCls="qbGStatus"+(cfg.running?" on":(cfg.enabled?" warn":""));
+    var stBox=mk("div",stCls);
+    stBox.id="__qbMcpRunning";stBox.appendChild(mk("i","")); 
+    var stTxt=cfg.running?"MCP 服务运行中":(cfg.enabled?"已启用，但 MCP 服务尚未运行（可能正在启动或启动失败）":"MCP 服务未启用");
+    stBox.appendChild(mk("span","",stTxt));
+    box.appendChild(stBox);
+
+    var row1=mk("label","qbGRow");row1.style.cursor="pointer";
+    var cb=document.createElement("input");cb.type="checkbox";cb.className="qbGCheck";cb.id="__qbMcpEnabled";cb.checked=!!cfg.enabled;row1.appendChild(cb);row1.appendChild(mk("span","","启用 MCP 服务"));box.appendChild(row1);
+    var row1b=mk("label","qbGRow");row1b.style.cursor="pointer";
+    var cb2=document.createElement("input");cb2.type="checkbox";cb2.className="qbGCheck";cb2.id="__qbMcpDangerous";cb2.checked=!!cfg.allowDangerous;row1b.appendChild(cb2);row1b.appendChild(mk("span","","允许高危操作（删除 / 停止 / 开始任务）"));box.appendChild(row1b);
+    var tip2=mk("div","qbGTip","关闭后 AI 只能查看信息与添加任务，无法删除或启停任务。");tip2.style.marginTop="-10px";tip2.style.fontSize="11px";box.appendChild(tip2);
+
+    var row2=mk("div","qbGRow");
+    var l2=mk("span","","服务端口");l2.style.color="var(--qb-sub)";l2.style.fontSize="12px";l2.style.flex="0 0 auto";
+    var pin=document.createElement("input");pin.type="number";pin.min="1024";pin.max="65535";pin.step="1";pin.inputMode="numeric";pin.className="qbGInput";pin.id="__qbMcpPort";pin.value=cfg.port||"";pin.setAttribute("aria-label","MCP 服务端口（1024-65535）");pin.style.width="130px";pin.style.flex="0 0 auto";
+    row2.appendChild(l2);row2.appendChild(pin);box.appendChild(row2);
+
+    box.appendChild(mk("div","qbGLabel","Web API Key（客户端鉴权用）"));
+    var row3=mk("div","qbGRow");
+    var kin=document.createElement("input");kin.type="text";kin.className="qbGInput";kin.value=cfg.apiKey||"";kin.readOnly=true;kin.setAttribute("aria-label","Web API Key");row3.appendChild(kin);
+    var kcp=mk("button","qbGBtn","复制");kcp.type="button";kcp.setAttribute("aria-label","复制 Web API Key");kcp.onclick=function(){window.__qbCopyText(kin.value).then(function(ok){window.__qbToast(ok?"success":"error",ok?"Key 已复制":"复制失败");});};row3.appendChild(kcp);
+    var rot=mk("button","qbGBtn","重新生成");rot.type="button";rot.id="__qbMcpRotate";
+    var rotArmed=false,rotTimer=null,rotBusy=false;
+    function disarmRotate(){rotArmed=false;if(rotTimer){clearTimeout(rotTimer);rotTimer=null;}rot.textContent="重新生成";rot.className="qbGBtn";rot.title="";}
+    rot.onclick=function(){
+      if(rotBusy)return;
+      if(!rotArmed){
+        // 二次确认：第一次点击只进入待确认状态（5s 内再点一次才真正轮换）
+        rotArmed=true;rot.textContent="再点一次确认重新生成";rot.className="qbGBtn qbGBtnDanger";rot.title="旧 Key 会立即失效，已连接的 AI 客户端需要重新配置";
+        rotTimer=setTimeout(disarmRotate,5000);
+        return;
+      }
+      disarmRotate();rotBusy=true;rot.disabled=true;rot.textContent="生成中…";
+      window.__qbToast("info","正在重新生成 Key...");
+      fetch(P+"/api/mcp/key/rotate",window.__qbH({method:"POST"})).then(function(r){return r.json();}).then(function(r2){
+        if(r2&&r2.success){kin.value=r2.apiKey;window.__qbToast("success","已生成新 Key，旧 Key 立即失效");}
+        else{window.__qbToast("error","生成失败: "+((r2&&r2.error)||"未知错误"));}
+      }).catch(function(){window.__qbToast("error","生成失败，网络错误");}).then(function(){rotBusy=false;if(rot.isConnected){rot.disabled=false;rot.textContent="重新生成";}});
+    };
+    row3.appendChild(rot);box.appendChild(row3);
+
+    box.appendChild(mk("div","qbGLabel","MCP 连接地址"));
+    var row4=mk("div","qbGRow");
+    // 连接地址：跟随当前页面协议（HTTPS 反代场景不能写死 http）
+    var uin=document.createElement("input");uin.type="text";uin.className="qbGInput";uin.readOnly=true;uin.value=(location.protocol==="https:"?"https://":"http://")+location.hostname+":"+(cfg.port||"")+"/mcp";uin.setAttribute("aria-label","MCP 连接地址");row4.appendChild(uin);
+    var ucp=mk("button","qbGBtn","复制");ucp.type="button";ucp.onclick=function(){window.__qbCopyText(uin.value).then(function(ok){window.__qbToast(ok?"success":"error",ok?"地址已复制":"复制失败");});};row4.appendChild(ucp);box.appendChild(row4);
+
+    // 预览里保持 <API Key> 占位符，不把真实 Key 铺在界面上；完整配置走单独的复制按钮
+    var clientJson=function(withKey){
+      return JSON.stringify({mcpServers:{qbittorrent:{type:"http",url:uin.value,headers:{Authorization:"Bearer "+(withKey?(kin.value||"<API Key>"):"<API Key>")}}}},null,2);
+    };
+    var hint=mk("div","qbGHint","客户端配置 JSON（API Key 已用占位符代替）：\n"+clientJson(false));box.appendChild(hint);
+    var copyRow=mk("div","qbGCopyRow");
+    var ccp=mk("button","qbGBtn","复制完整配置（含 Key）");ccp.type="button";ccp.id="__qbMcpCopyFull";ccp.onclick=function(){
+      if(!kin.value){window.__qbToast("warning","请先生成 API Key");return;}
+      window.__qbCopyText(clientJson(true)).then(function(ok){window.__qbToast(ok?"success":"error",ok?"完整配置已复制（含 API Key，请妥善保管）":"复制失败");});
+    };
+    copyRow.appendChild(ccp);
+    copyRow.appendChild(mk("div","qbGCopyNote","含密钥，请勿外传或粘贴到公开场合"));box.appendChild(copyRow);
+
+    var btns=mk("div","qbGBtns");
+    var cancel=mk("button","qbGBtn","取消");cancel.type="button";
+    var save=mk("button","qbGBtn qbGBtnP","保存并生效");save.type="button";save.id="__qbMcpSave";
+    var saving=false;
+    function closePanel(){
+      try{if(rotTimer){clearTimeout(rotTimer);rotTimer=null;}}catch(e){}
+      try{document.removeEventListener("keydown",onKey,true);}catch(e){}
+      try{if(ov.parentNode)ov.parentNode.removeChild(ov);}catch(e){}
+      try{if(prevFocus&&typeof prevFocus.focus==="function"&&prevFocus.isConnected)prevFocus.focus();}catch(e){}
+    }
+    function focusables(){
+      var list=box.querySelectorAll('button:not([disabled]),input:not([disabled]):not([type="hidden"]),select:not([disabled]),textarea:not([disabled]),a[href],[tabindex]:not([tabindex="-1"])');
+      return Array.prototype.filter.call(list,function(el){try{return el.hidden!==true&&el.getAttribute("aria-hidden")!=="true";}catch(e){return true;}});
+    }
+    function onKey(ev){
+      try{
+        var k=ev.key||"";var kc=ev.keyCode;
+        if(k==="Escape"||k==="Esc"||kc===27){if(ev.preventDefault)ev.preventDefault();if(ev.stopPropagation)ev.stopPropagation();closePanel();return;}
+        if(k==="Tab"||kc===9){
+          var f=focusables();if(!f.length){if(ev.preventDefault)ev.preventDefault();return;}
+          var first=f[0],last=f[f.length-1],active=document.activeElement;
+          if(ev.shiftKey){if(active===first||!box.contains(active)){if(ev.preventDefault)ev.preventDefault();try{last.focus();}catch(e){}}}
+          else{if(active===last||!box.contains(active)){if(ev.preventDefault)ev.preventDefault();try{first.focus();}catch(e){}}}
+        }
+      }catch(e){}
+    }
+    cancel.onclick=function(){closePanel();};
+    save.onclick=function(){
+      if(saving)return;
+      var raw=String(pin.value==null?"":pin.value).trim();
+      var pt=/^\d+$/.test(raw)?parseInt(raw,10):NaN;
+      if(!(pt>=1024&&pt<=65535)){window.__qbToast("error","端口需为 1024-65535 之间的整数");try{pin.focus();}catch(e){}return;}
+      saving=true;save.disabled=true;save.textContent="保存中…";
+      fetch(P+"/api/mcp/config",window.__qbH({method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({enabled:cb.checked,port:pt,allowDangerous:cb2.checked})})).then(function(r){return r.json();}).then(function(r2){
+        if(r2&&r2.success){window.__qbToast("success","MCP 配置已保存并生效");closePanel();}
+        else{window.__qbToast("error","保存失败: "+((r2&&r2.error)||"未知错误"));}
+      }).catch(function(){window.__qbToast("error","保存失败，网络错误");}).then(function(){saving=false;if(save.isConnected){save.disabled=false;save.textContent="保存并生效";}});
+    };
+    btns.appendChild(cancel);btns.appendChild(save);box.appendChild(btns);
+    ov.onclick=function(ev){if(ev.target===ov)closePanel();};
+    ov.appendChild(box);ov.__qbClose=closePanel;
+    document.body.appendChild(ov);
+    try{document.addEventListener("keydown",onKey,true);}catch(e){}
+    try{cb.focus();}catch(e){}
+  }).catch(function(){window.__qbToast("error","读取 MCP 配置失败");});
+}
+
+/* ===== 4. 标题栏：4 个入口直接平铺在右侧 ===== */
+function __qbNewTabFallback(){
+  try{
+    if(!fe)return;
+    if(window.parent!==window.top&&!fe.closest(".trim-ui__app-layout--window")){return;}
+    if(document.getElementById("qb-newwindow-float")){return;}
+    var d=document.createElement("div");d.id="qb-newwindow-float";d.title="在新标签页打开原生界面";d.textContent="在新标签页打开原生界面";
+    d.style.cssText="position:fixed;right:16px;top:16px;z-index:2147483647;padding:9px 14px;border-radius:10px;background:#0ea5e9;color:#fff;font-size:13px;line-height:1;font-family:-apple-system,BlinkMacSystemFont,'Segoe UI','Microsoft YaHei',sans-serif;box-shadow:0 8px 24px rgba(0,0,0,.28);cursor:pointer;user-select:none;";
+    d.onclick=function(){var w=null;try{w=window.open(location.href,"_blank");}catch(e){}if(w){d.style.display="none";}};
+    (document.body||document.documentElement).appendChild(d);
+  }catch(e){}
+}
+/* 是否「原生 WebUI 主页面」（qBittorrent 的 index.html，根节点 #desktop）。
+ * 对话框页（addtorrent.html / speedlimit.html / setlocation.html / newtag.html …）
+ * 同样是 iframe 文档、同样没有 #app，但它们只是页面内 MochaUI 窗口的内容：
+ * 当成主页面处理就会在「添加种子 / 添加磁力链接」等操作时白开一个浏览器窗口。
+ * 路径判断是兜底：上游若改了根节点 id，主页面仍能识别。 */
+function _qBIsMainPath(){var p=location.pathname;return p===P||p===P+"/"||p===P+"/index.html";}
+/* 主文档 = 要跑下载目录/标题/宿主桥这些全局逻辑的页面。首屏时 body 还没解析，
+ * #app/#desktop 都取不到，只能看路径：qbt 的对话框页都是 *.html，
+ * 主文档是应用根路径或 index.html（两家 WebUI 都挂在根上）。 */
+function _qBIsMainDoc(){var p=location.pathname;return /\.html?$/i.test(p)?/\/index\.html$/i.test(p):true;}
+function _qBIsWebUIMain(){return !!document.getElementById("desktop")||_qBIsMainPath();}
+function _qBParentDoc(){try{return (window.parent&&window.parent!==window)?window.parent.document:null;}catch(e){return null;}}
+function _qBIncNum(s){var m=/^qb(\d+)$/.exec(String(s||""));return m?parseInt(m[1],10):0;}
+function _qBCopyFallback(text){
+  try{var ta=document.createElement("textarea");ta.value=text;ta.style.position="fixed";ta.style.opacity="0";(document.body||document.documentElement).appendChild(ta);ta.select();document.execCommand("copy");ta.parentNode.removeChild(ta);return true;}catch(e){return false;}
+}
+function _qBEnsureToolbarStyle(pdoc){
+  if(!pdoc||pdoc.getElementById("qb-toolbar-style"))return;
+  try{
+    var st=pdoc.createElement("style");st.id="qb-toolbar-style";
+    /* 正常挂载与原始提交一致：按钮直接作为宿主标题栏右侧容器的子元素，使用宿主 Tailwind
+       工具类（w-base 固定宽度 / h-full / px-[15px] / 居中 / hover 背景），各自拥有互不挤压的
+       独立点击区；这里只补充降级悬浮容器与键盘 focus 样式。 */
+    st.textContent=
+      "#qb-toolbar-group{display:flex;align-items:center;height:100%;flex:0 0 auto;min-width:0;}"+
+      "#qb-toolbar-group[data-qb-fallback='1']{position:fixed;top:8px;right:12px;z-index:2147483645;height:44px;border-radius:10px;overflow:hidden;background:rgba(30,32,38,.88);color:#fff;box-shadow:0 6px 20px rgba(0,0,0,.28);}"+
+      ".qb-tbtn:focus-visible{background:var(--semi-color-fill-0,rgba(127,127,127,.16));outline:none;}"+
+      "#qb-toolbar-group[data-qb-fallback='1'] .qb-tbtn{color:#fff!important;}"+
+      "#qb-toolbar-group[data-qb-fallback='1'] .qb-tbtn:hover{background:rgba(255,255,255,.14);}";
+    (pdoc.head||pdoc.documentElement).appendChild(st);
+  }catch(e){}
+}
+var _qbObs=null,_qbObsTimer=null;
+function _qbObserveTitlebar(){
+  if(_dead||!fe)return;
+  var pdoc=_qBParentDoc();if(!pdoc||!pdoc.documentElement)return;
+  function tick(){if(_qbObsTimer)return;_qbObsTimer=setTimeout(function(){_qbObsTimer=null;if(!_dead)addBtn();},120);}
+  try{if(_qbObs)_qbObs.disconnect();_qbObs=new MutationObserver(tick);_qbObs.observe(pdoc.documentElement,{childList:true,subtree:true});}catch(e){}
+  tick();
+}
+function addBtn(){
+  if(_dead)return;
+  var pdoc=_qBParentDoc();if(!pdoc||!pdoc.documentElement)return;
+  _qBEnsureToolbarStyle(pdoc);
+  var host=null;try{host=fe&&fe.closest?fe.closest(".trim-ui__app-layout--window"):null;}catch(e){}
+  var header=host?host.querySelector(".trim-ui__app-layout--header"):null;
+  var right=header?header.querySelector(":scope > div:last-child"):null;
+  // 宿主标题栏尚未就绪（或布局类名变了）时降级成固定悬浮的一组按钮，而不是彻底不显示
+  var fallback=!right;
+  var mount=right||pdoc.body;
+  if(!mount)return;
+  var mine=_qBIncNum(_QB_INC);
+  var btnIds=["qb-pickfolder-btn","qb-openfolder-btn","qb-newwindow-btn","qb-mcp-btn"];
+  var olds=pdoc.querySelectorAll("#qb-toolbar-group,#qb-pickfolder-btn,#qb-openfolder-btn,#qb-newwindow-btn,#qb-mcp-btn,#qb-more-btn,#qb-more-menu");
+  var i,staleNewer=false,sameCount=0,sameParent=null,sameOk=true;
+  for(i=0;i<olds.length;i++){
+    var el=olds[i];
+    var n=_qBIncNum(el.getAttribute("data-qb-inc"));
+    if(n>mine)staleNewer=true;
+    if(n===mine&&btnIds.indexOf(el.id)>=0){
+      if(sameParent===null)sameParent=el.parentNode;
+      if(el.parentNode!==sameParent)sameOk=false;
+      sameCount++;
+    }
+  }
+  if(staleNewer)return; // 更新的 iframe 上下文已经接管标题栏，旧代次不要抢回来
+  if(sameCount===4&&sameOk)return; // 本代次 4 个入口都在同一父容器里，无需重建
+  for(i=olds.length-1;i>=0;i--){try{olds[i].parentNode.removeChild(olds[i]);}catch(e){}}
+
+  function doPickFlow(){
+    if(window.__qbPick&&window.__qbPick.pickIntoDefault){window.__qbPick.pickIntoDefault();return;}
+    var opts={multiple:false,directory:true,title:"选择下载目录",okText:"确认选择",sidebarGroup:["myFiles","otherShare","favorites"]};
+    function doPick(){
+      var sel=sdk&&sdk.pickUserFile?sdk.pickUserFile.bind(sdk):null;var notify=window.__qbToast;
+      if(!sel){notify("error","文件选择器不可用");return;}
+      sel(opts).then(function(res){
+        var p=null;if(Array.isArray(res)){p=res[0];}else if(res&&res.data){p=Array.isArray(res.data)?res.data[0]:res.data;}else if(res&&res.paths&&res.paths.length){p=res.paths[0];}
+        if(!p){notify("warning","未选择目录");return;}
+        fetch(P+"/api/set-save-path",window.__qbH({method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({path:p})})).then(function(r){return r.json();}).then(function(r2){
+          if(r2.success){
+            if(r2.applied){
+              try{if(window.__qbSyncSavePathPrefs)window.__qbSyncSavePathPrefs(p);}catch(e){}
+              notify("success","下载目录已设置为: "+p);_dlPath=p;_dlPathDisplay=p;
+              try{var pd=_qBParentDoc();var _of=pd&&pd.getElementById("qb-openfolder-btn");if(_of){_of.title="打开下载目录: "+p;}}catch(e){}
+            }else{notify("success","配置已保存，请重启应用后生效");}
+          }else{notify("error","设置失败: "+((r2&&r2.error)||"未知错误"));}
+        }).catch(function(){notify("error","设置失败，网络错误");});
+      }).catch(function(err){var m=(err&&err.message)||"无法打开文件选择器";if(m.indexOf("cancel")>-1||m.indexOf("canceled")>-1){return;}notify("error","选择目录失败: "+m);});
+    }
+    if(!sdk.ready){setTimeout(doPick,800);}else{doPick();}
+  }
+  function doOpenFolder(){
+    fetch(P+"/api/download-path",window.__qbH()).then(function(r){return r.json();}).then(function(d){
+      if(d&&d.success&&d.path){
+        sdk.openFileManager(d.path).catch(function(){
+          var copied=false;try{if(typeof window.__qbCopyText==="function"){window.__qbCopyText(d.path);copied=true;}}catch(e){}
+          if(!copied)copied=_qBCopyFallback(d.path);
+          window.__qbToast("error",copied?"打开下载目录失败，路径已复制: "+d.path:"打开下载目录失败: "+d.path);
+        });
+      }else{window.__qbToast("error","无法获取下载目录路径");}
+    }).catch(function(){window.__qbToast("error","获取下载目录失败");});
+  }
+  /* 与原始提交一致的按钮布局/样式：直接作为宿主标题栏右侧容器的子元素（不额外包一层，
+     避免破坏宿主对标题栏子项的 flex 排列），沿用宿主 Tailwind 工具类：
+     flex h-full w-base shrink-0 固定每个按钮的独立点击宽度与高度，items-center/justify-center
+     垂直水平居中，px-[15px] 内边距，text-[var(--semi-color-text-0)] 文字/图标色，
+     hover:bg-[var(--semi-color-fill-0)] 悬停背景。4 个入口统一同一串 class，无逐个特例。 */
+  var BTN_CLASS="qb-tbtn flex h-full w-base shrink-0 cursor-pointer items-center justify-center px-[15px] text-[var(--semi-color-text-0)] hover:bg-[var(--semi-color-fill-0)]";
+  function makeBtn(id,title,svg,fn){
+    var el=pdoc.createElement("div");
+    el.id=id;el.className=BTN_CLASS;el.title=title;el.setAttribute("data-qb-inc",_QB_INC);
+    el.setAttribute("role","button");el.setAttribute("tabindex","0");el.setAttribute("aria-label",title);
+    el.innerHTML=svg;
+    el.onclick=function(e){try{e.stopPropagation();}catch(_e){}if(typeof fn==="function"){try{fn();}catch(_e){}}};
+    el.ondblclick=function(e){try{e.stopPropagation();}catch(_e){}};
+    el.onkeydown=function(e){var k=(e&&e.key)||"";if(k==="Enter"||k===" "||(e&&(e.keyCode===13||e.keyCode===32))){try{e.preventDefault();e.stopPropagation();}catch(_e){}if(typeof fn==="function"){try{fn();}catch(_e){}}}};
+    return el;
+  }
+  var SVG="xmlns=\"http://www.w3.org/2000/svg\" width=\"16\" height=\"16\" viewBox=\"0 0 24 24\" aria-hidden=\"true\"";
+  // 选择下载目录：普通文件夹图标（不再用误导性的「+」）
+  var svgPick='<svg '+SVG+'><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z"/></svg>';
+  // 打开下载目录：张开的文件夹
+  var svgOpen='<svg '+SVG+'><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="m6 14 1.45-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.55 6a2 2 0 0 1-1.94 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.93a2 2 0 0 1 1.66.9l.82 1.2a2 2 0 0 0 1.66.9H18a2 2 0 0 1 2 2v2"/></svg>';
+  // 新标签页打开：外链图标
+  var svgNew='<svg '+SVG+'><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M10 4H6a2 2 0 0 0-2 2v12a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4m-8-2l8-8m0 0v5m0-5h-5"/></svg>';
+  // MCP 设置：插头图标
+  var svgMcp='<svg '+SVG+'><path fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M9 3v6m6-6v6M6 9h12v2a6 6 0 0 1-12 0V9zm6 11v2"/></svg>';
+
+  // 4 个入口统一为纯图标按钮，含义靠 tooltip / aria-label 说明
+  var bPick=makeBtn("qb-pickfolder-btn","选择下载目录（立即生效）",svgPick,doPickFlow);
+  var bOpen=makeBtn("qb-openfolder-btn","打开下载目录",svgOpen,doOpenFolder);
+  var bNew=makeBtn("qb-newwindow-btn","在新标签页打开",svgNew,function(){window.open(window.location.href,"_blank","noopener");});
+  var bMcp=makeBtn("qb-mcp-btn","MCP 设置（AI 客户端接入）",svgMcp,function(){__qbMcpPanel();});
+  var btns=[bPick,bOpen,bNew,bMcp];
+  var inserted=false;
+  if(right){
+    // 原始排列方式：4 个按钮直接插到标题栏右侧容器最前面，顺序 选择目录 / 打开目录 / 新标签 / MCP
+    // 任一步插入失败就整体回滚，避免按钮分裂在两个容器里
+    try{var added=[];for(var k=btns.length-1;k>=0;k--){right.insertBefore(btns[k],right.firstChild);added.push(btns[k]);}inserted=true;}catch(e){try{for(var ai=0;ai<added.length;ai++){if(added[ai].parentNode)added[ai].parentNode.removeChild(added[ai]);}}catch(e2){}}
+  }
+  if(!inserted){
+    // 取不到宿主 header（或插入失败）时降级为固定悬浮的一组按钮，而不是彻底不显示
+    var grp=pdoc.createElement("div");grp.id="qb-toolbar-group";grp.setAttribute("data-qb-inc",_QB_INC);grp.setAttribute("data-qb-fallback","1");
+    for(var j=0;j<btns.length;j++)grp.appendChild(btns[j]);
+    try{mount.appendChild(grp);}catch(e){}
+  }
+}
+function _qBDetect(){
+  if(_dead)return;
+  if(document.getElementById("app")){
+    if(fe)_qbObserveTitlebar();
+  }else if(_qBIsWebUIMain()){var _w=window.open(window.location.href,"_blank");if(_w){try{if(fe){var _qc=fe.closest(".trim-ui__app-layout--window");if(_qc){var _x=_qc.querySelector("[class*='close']")||_qc.querySelector("[class*='Close']");if(_x&&typeof _x.click==="function"){_x.click();}}}}catch(e){}}else{if(fe)_qbObserveTitlebar();__qbNewTabFallback();}}
+}
+try{window.addEventListener("pagehide",function(){_dead=true;try{if(_qbObs)_qbObs.disconnect();}catch(e){}try{if(_qbObsTimer)clearTimeout(_qbObsTimer);}catch(e){}try{if(_qbThemeRetryTimer){clearTimeout(_qbThemeRetryTimer);_qbThemeRetryTimer=0;}}catch(e){}try{sdk._abortPending("pagehide");}catch(e){}try{var pd=_qBParentDoc();if(pd){var _kill=["qb-toolbar-group","qb-pickfolder-btn","qb-openfolder-btn","qb-newwindow-btn","qb-mcp-btn","qb-newwindow-float"];for(var _ki=0;_ki<_kill.length;_ki++){var g=pd.getElementById(_kill[_ki]);if(g&&g.getAttribute("data-qb-inc")===_QB_INC&&g.parentNode)g.parentNode.removeChild(g);}}}catch(e){}});}catch(e){}
+try{window.addEventListener("pageshow",function(ev){if(ev&&ev.persisted){_dead=false;_qBDetect();}});}catch(e){}
+if(document.readyState==="loading"){document.addEventListener("DOMContentLoaded",_qBDetect);}else{_qBDetect();}
+}catch(e){console.warn("[qB]:",e.message);}
+})();</script>

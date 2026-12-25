@@ -143,7 +143,7 @@ def extract_config_callback_awk():
 
 
 def run_config_callback_merge(awk_body, config_text, alt_ui="true",
-                              addr="0.0.0.0", lha="true",
+                              ui_changed="1", addr="0.0.0.0", lha="true",
                               wizard_user="", wizard_pass="",
                               root="/ui/vuetorrent"):
     """按 cmd/config_callback 的调用方式跑合并 awk（同一个文件传两次）。"""
@@ -156,7 +156,8 @@ def run_config_callback_merge(awk_body, config_text, alt_ui="true",
         with open(script, "w", encoding="utf-8") as f:
             f.write(awk_body)
         r = subprocess.run(
-            ["awk", "-v", "alt_ui=" + alt_ui, "-v", "addr=" + addr,
+            ["awk", "-v", "alt_ui=" + alt_ui, "-v", "ui_changed=" + ui_changed,
+             "-v", "addr=" + addr,
              "-v", "lha=" + lha, "-v", "wizard_user=" + wizard_user,
              "-v", "wizard_pass=" + wizard_pass, "-v", "root=" + root,
              "-f", script, conf, conf],
@@ -240,6 +241,88 @@ def test_config_callback_merge():
     check("D7 填了新密码则覆盖 [WebUI] 段", "Password_PBKDF2=pbkdf2_test" in section_body(out7, "WebUI"), out7)
     out8, _ = run_config_callback_merge(awk, WEBUI_ONLY, alt_ui="true")
     check("D8 密码留空时不动原配置", "Password_PBKDF2" not in out8, out8)
+
+    # D9 用户没改界面类型（ui_changed=0）：保存密码 / 其他设置不能把
+    #    AlternativeUIEnabled 与 RootFolder 强制改回默认 VueTorrent。
+    native_conf = WEBUI_ONLY.replace("AlternativeUIEnabled=true", "AlternativeUIEnabled=false")
+    out9, _ = run_config_callback_merge(awk, native_conf, alt_ui="false",
+                                        ui_changed="0", wizard_pass="pbkdf2_new")
+    webui9 = section_body(out9, "WebUI")
+    check("D9 未改界面类型时保留 native 现值",
+          re.search(r'^AlternativeUIEnabled=false$', webui9, re.M) is not None, webui9)
+    check("D9 未改界面类型时保留用户 RootFolder",
+          "RootFolder=/user/own/vuetorrent" in webui9, webui9)
+    check("D9 密码仍按新值写入", "Password_PBKDF2=pbkdf2_new" in webui9, webui9)
+
+    # D10 历史写法同样保留现值
+    legacy_native = LEGACY.replace("AlternativeUIEnabled=true", "AlternativeUIEnabled=false")
+    out10, _ = run_config_callback_merge(awk, legacy_native, alt_ui="false",
+                                         ui_changed="0", wizard_pass="pbkdf2_new")
+    check("D10 历史写法未改界面类型时保留 native",
+          "WebUI\\AlternativeUIEnabled=false" in out10, out10)
+    check("D10 历史写法密码仍更新", "WebUI\\Password_PBKDF2=pbkdf2_new" in out10, out10)
+
+
+def run_config_callback(config_text, extra_env=None):
+    """真实执行 cmd/config_callback（配置文件存在、应用处于停止状态，不碰进程）。"""
+    tmp = tempfile.mkdtemp(prefix="qbt-cb-")
+    try:
+        confdir = os.path.join(tmp, "qBittorrent", "config")
+        os.makedirs(confdir, exist_ok=True)
+        conf = os.path.join(confdir, "qBittorrent.conf")
+        with open(conf, "w", encoding="utf-8") as f:
+            f.write(config_text)
+        pkvtmp = os.path.join(tmp, "tmp")
+        os.makedirs(pkvtmp, exist_ok=True)
+        # Git Bash on Windows 没有 util-linux 的 flock；测试环境给一个空实现，
+        # 让 config_callback 能真正执行到配置合并（fnOS 真机自带 flock）。
+        fakebin = os.path.join(tmp, "bin")
+        os.makedirs(fakebin, exist_ok=True)
+        flock = os.path.join(fakebin, "flock")
+        with open(flock, "w", encoding="utf-8") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        os.chmod(flock, 0o755)
+        env = dict(os.environ)
+        env["PATH"] = fakebin + os.pathsep + env.get("PATH", "")
+        env.update({
+            "TRIM_PKGVAR": tmp,
+            "TRIM_PKGTMP": pkvtmp,
+            "TRIM_APPDEST": "/tmp/fake-qbt-target",
+        })
+        for k in ("wizard_ui_type", "wizard_username", "wizard_password"):
+            env.pop(k, None)
+        if extra_env:
+            env.update(extra_env)
+        r = subprocess.run(["bash", os.path.join(REPO, "cmd", "config_callback")],
+                           capture_output=True, text=True, env=env)
+        with open(conf, encoding="utf-8") as f:
+            out = f.read()
+        return out, r.stdout + r.stderr
+    finally:
+        subprocess.run(["rm", "-rf", tmp])
+
+
+def test_config_callback_preserves_ui():
+    """D11. 真实 config_callback：不传/回传相同 wizard_ui_type 时不覆盖当前界面类型"""
+    native_conf = WEBUI_ONLY.replace("AlternativeUIEnabled=true", "AlternativeUIEnabled=false")
+    # 典型场景：用户在飞牛设置里只改密码，向导没有带界面类型字段。
+    out, log = run_config_callback(native_conf)
+    webui = section_body(out, "WebUI")
+    check("D11 缺 wizard_ui_type 时保留 native",
+          re.search(r'^AlternativeUIEnabled=false$', webui, re.M) is not None, out + log)
+    check("D11 缺 wizard_ui_type 时保留 RootFolder",
+          "RootFolder=/user/own/vuetorrent" in webui, out + log)
+
+    # 回传与当前相同的 native：也不应改动。
+    out2, log2 = run_config_callback(native_conf, {"wizard_ui_type": "native"})
+    check("D11 wizard_ui_type 与现值相同仍保留 native",
+          "AlternativeUIEnabled=false" in section_body(out2, "WebUI"), out2 + log2)
+
+    # 用户明确切回 vuetorrent 时才应改写。
+    out3, log3 = run_config_callback(native_conf, {"wizard_ui_type": "vuetorrent"})
+    webui3 = section_body(out3, "WebUI")
+    check("D11 明确切换时才改为 vuetorrent",
+          re.search(r'^AlternativeUIEnabled=true$', webui3, re.M) is not None, out3 + log3)
 
 
 def run_config_init(config_text):
@@ -467,7 +550,8 @@ def main():
     print("qBittorrent.conf 键名写法兼容性回归测试")
     print("=" * 62)
     for fn in (test_install_merge,
-               test_config_callback_merge, test_config_init_read,
+               test_config_callback_merge, test_config_callback_preserves_ui,
+               test_config_init_read,
                test_default_config_templates, test_upgrade_rewrite,
                test_compat_hint_go_asset):
         print(fn.__name__ + "  " + (fn.__doc__ or "").strip())

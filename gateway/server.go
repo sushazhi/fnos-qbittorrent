@@ -29,6 +29,7 @@ func runGateway(sockPath, host string, port int, configPath string) error {
 	// newGateway 已经在 core.go 里装配好 static/trim/mcp，这里只发布实例
 	gw := newGateway(sockPath, host, port, configPath)
 	g = gw
+	logf("gateway 启动：包版本=%s upstream=%s:%d config=%s", gatewayVersion, host, port, configPath)
 
 	if err := clearStaleSocket(sockPath); err != nil {
 		return err

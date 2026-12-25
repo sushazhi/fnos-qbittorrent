@@ -167,12 +167,35 @@ func (s *MCPSupervisor) Ensure() {
 	}
 	proc := &mcpProc{cmd: cmd, done: make(chan struct{})}
 	go func() {
-		// 唯一的 Wait：进程自己退出时也要被回收，避免僵尸
+		// 唯一的 Wait：进程自己退出时也要被回收，避免僵尸；
+		// 顺手清掉 s.proc，让 Running() 能如实报告「未运行」。
 		_ = cmd.Wait()
 		close(proc.done)
+		s.mu.Lock()
+		if s.proc == proc {
+			s.proc = nil
+		}
+		s.mu.Unlock()
 	}()
 	s.proc = proc
 	logf("mcp server spawned (pid %d, port %d, allow_dangerous=%v)", cmd.Process.Pid, port, cfg.allowDangerous)
+}
+
+// Running 报告 MCP 子进程当前是否存活（供 /api/mcp/config 的 running 字段使用）。
+// 不能只看 s.proc 非空：进程自然退出后 done 已关闭但字段可能还没被清理。
+func (s *MCPSupervisor) Running() bool {
+	s.mu.Lock()
+	proc := s.proc
+	s.mu.Unlock()
+	if proc == nil {
+		return false
+	}
+	select {
+	case <-proc.done:
+		return false
+	default:
+		return true
+	}
 }
 
 // mcpArch 返回 MCP 二进制文件名里的架构后缀（与 build.py / CI 的命名一致）。

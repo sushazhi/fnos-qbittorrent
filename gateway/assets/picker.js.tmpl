@@ -158,13 +158,26 @@
         // 路径不走 fnOS 的目录授权。JS 侧还有一层隐藏兜底（suppressUpstreamExplorer），
         // 这里的 :has 只是让重渲染后的那一瞬间也不闪出来；不支持 :has 的旧内核直接忽略。
         "[data-qb-pick=vue] .v-field__append-inner>.v-btn:has(.mdi-folder){display:none!important;}" +
-        ".qb-pick-toast{position:fixed;top:16px;right:16px;z-index:2147483647;display:flex;" +
-          "align-items:center;gap:10px;max-width:380px;padding:12px 16px;border-radius:10px;" +
-          "background:rgba(28,30,36,.96);color:#fff;font-size:13px;line-height:1.5;" +
-          "box-shadow:0 10px 30px rgba(0,0,0,.35);word-break:break-all;}" +
+        // 统一通知队列：右上角固定容器纵向堆叠（间距 8px），每条可单独关闭、
+        // hover/focus 时暂停倒计时。注入层的 window.__qbToast 复用这一套（见 inject 模板）。
+        "#qb-toast-stack{position:fixed;top:16px;right:16px;z-index:2147483647;display:flex;" +
+          "flex-direction:column;align-items:flex-end;gap:8px;max-width:calc(100vw - 32px);" +
+          "pointer-events:none;}" +
+        ".qb-pick-toast{--qb-toast-bg:rgba(30,32,38,.96);--qb-toast-fg:#fff;" +
+          "--qb-toast-shadow:0 10px 30px rgba(0,0,0,.35);--qb-toast-action-bg:rgba(127,127,127,.22);" +
+          "pointer-events:auto;position:relative;display:flex;align-items:center;gap:10px;" +
+          "max-width:380px;padding:12px 12px 12px 16px;border-radius:10px;" +
+          "background:var(--qb-toast-bg);color:var(--qb-toast-fg);font-size:13px;line-height:1.5;" +
+          "box-shadow:var(--qb-toast-shadow);word-break:break-all;}" +
+        ":root[data-theme='light'] .qb-pick-toast{--qb-toast-bg:rgba(255,255,255,.97);" +
+          "--qb-toast-fg:#1f2430;--qb-toast-shadow:0 10px 30px rgba(15,23,42,.18);" +
+          "--qb-toast-action-bg:rgba(15,23,42,.08);}" +
+        "@media (prefers-color-scheme:light){:root:not([data-theme]) .qb-pick-toast{" +
+          "--qb-toast-bg:rgba(255,255,255,.97);--qb-toast-fg:#1f2430;" +
+          "--qb-toast-shadow:0 10px 30px rgba(15,23,42,.18);--qb-toast-action-bg:rgba(15,23,42,.08);}}" +
         ".qb-pick-toast i{width:18px;height:18px;flex:0 0 auto;border-radius:50%;" +
           "display:flex;align-items:center;justify-content:center;font-style:normal;" +
-          "font-size:12px;font-weight:700;}" +
+          "font-size:12px;font-weight:700;color:#fff;}" +
         ".qb-pick-toast.success i{background:#22c55e;}" +
         ".qb-pick-toast.error i{background:#ef4444;}" +
         ".qb-pick-toast.warning i{background:#f59e0b;}" +
@@ -174,15 +187,36 @@
           "padding:3px 10px;border:1px solid currentColor;border-radius:6px;" +
           "background:transparent;color:inherit;font:inherit;font-size:12px;" +
           "line-height:1.4;cursor:pointer;opacity:.85;text-decoration:none;white-space:nowrap;}" +
-        ".qb-pick-toast button.qb-pick-toast-action:hover,a.qb-pick-toast-action:hover{opacity:1;background:rgba(127,127,127,.22);}";
+        ".qb-pick-toast button.qb-pick-toast-action:hover,a.qb-pick-toast-action:hover{opacity:1;background:var(--qb-toast-action-bg);}" +
+        ".qb-pick-toast-close{flex:0 0 auto;display:inline-flex;align-items:center;justify-content:center;" +
+          "width:20px;height:20px;margin:-2px -4px 0 0;padding:0;border:0;border-radius:50%;" +
+          "background:transparent;color:inherit;font:inherit;font-size:16px;line-height:1;" +
+          "cursor:pointer;opacity:.55;}" +
+        ".qb-pick-toast-close:hover,.qb-pick-toast-close:focus-visible{opacity:1;" +
+          "background:var(--qb-toast-action-bg);outline:none;}";
       (document.head || document.documentElement).appendChild(st);
     } catch (e) {
       debug("inject style failed", e);
     }
   }
 
-  // action: {label, onClick, hold} —— 可选的操作按钮（例如「去授权」）。
+  function toastStack() {
+    var el = document.getElementById("qb-toast-stack");
+    if (!el) {
+      el = document.createElement("div");
+      el.id = "qb-toast-stack";
+      el.setAttribute("role", "region");
+      el.setAttribute("aria-label", "通知");
+      el.setAttribute("aria-live", "polite");
+      (document.body || document.documentElement).appendChild(el);
+    }
+    return el;
+  }
+
+  // action: {label, onClick, href, hold} —— 可选的操作按钮（例如「去授权」）。
   // 带按钮的提示停留更久（默认 12s），避免用户还没看清就消失了。
+  // 所有提示进入右上角 #qb-toast-stack 纵向堆叠（间距 8px）；每条支持手动关闭，
+  // hover / 键盘聚焦时暂停倒计时，移开后按剩余时间继续。
   function toast(type, message, action) {
     try {
       injectStyle();
@@ -190,16 +224,41 @@
       var marks = { success: "✓", error: "✕", warning: "!", info: "i" };
       var el = document.createElement("div");
       el.className = "qb-pick-toast " + (colors[type] ? type : "info");
+      el.setAttribute("role", "status");
       var icon = document.createElement("i");
+      icon.setAttribute("aria-hidden", "true");
       icon.textContent = marks[type] || "i";
       var text = document.createElement("span");
       text.textContent = String(message === undefined ? "" : message);
       el.appendChild(icon);
       el.appendChild(text);
       var timer = null;
+      var ttl = 3600;
+      var remaining = ttl;
+      var armedAt = 0;
+      var removed = false;
       function remove() {
+        if (removed) { return; }
+        removed = true;
         if (timer) { clearTimeout(timer); timer = null; }
         try { if (el.parentNode) { el.parentNode.removeChild(el); } } catch (e) {}
+      }
+      function arm(ms) {
+        if (timer) { clearTimeout(timer); }
+        remaining = ms;
+        armedAt = Date.now();
+        timer = later(remove, ms);
+      }
+      function pause() {
+        if (removed || !timer) { return; }
+        clearTimeout(timer);
+        timer = null;
+        remaining = Math.max(0, remaining - (Date.now() - armedAt));
+      }
+      function resume() {
+        if (removed || timer) { return; }
+        if (remaining <= 0) { remove(); return; }
+        arm(remaining);
       }
       var hasAction = !!(action && action.label &&
         (typeof action.onClick === "function" || action.href));
@@ -230,14 +289,38 @@
         });
         el.appendChild(act);
       }
-      (document.body || document.documentElement).appendChild(el);
-      timer = later(remove, hasAction ? (action.hold || 12000) : 3600);
+      var close = document.createElement("button");
+      close.type = "button";
+      close.className = "qb-pick-toast-close";
+      close.setAttribute("aria-label", "关闭通知");
+      close.title = "关闭";
+      close.textContent = "×";
+      close.addEventListener("click", function (ev) {
+        try { if (ev && ev.stopPropagation) { ev.stopPropagation(); } } catch (e) {}
+        try { if (ev && ev.preventDefault) { ev.preventDefault(); } } catch (e) {}
+        remove();
+      });
+      el.appendChild(close);
+      toastStack().appendChild(el);
+      ttl = hasAction ? ((action && action.hold) || 12000) : 3600;
+      arm(ttl);
+      el.addEventListener("mouseenter", pause);
+      el.addEventListener("mouseleave", resume);
+      el.addEventListener("focusin", pause);
+      el.addEventListener("focusout", function (ev) {
+        var next = ev && ev.relatedTarget;
+        if (!next || !el.contains(next)) { resume(); }
+      });
       return el;
     } catch (e) {
       debug("toast failed", e);
       return null;
     }
   }
+
+  // 注入层 window.__qbToast 复用本队列；独立加载 picker（测试/极端页面）时也能用。
+  window.__qbToastCore = toast;
+  window.__qbToast = function (type, message, action) { return toast(type, message, action); };
 
   /* ======================================================================
    * 2. 授权 URL 与回调解析
@@ -1267,9 +1350,16 @@
     });
   }
 
-  function announcePicked(path) {
+  // 选完只回填、不落盘：设置页的字段跟随用户点「保存 / 取消」统一提交。
+  // 之前这里先弹一条「已选择」再让 persistPrefPath 弹「已生效」，不仅两条叠在
+  // 一起，还会在用户点「取消」时把路径悄悄写进 qBittorrent。
+  function announcePicked(path, pendingSave) {
     displayPath(path).then(function (shown) {
-      toast("success", "已选择：" + shown);
+      if (pendingSave) {
+        toast("success", "已选择：" + shown + "（点击「保存」后生效）");
+      } else {
+        toast("success", "已选择：" + shown);
+      }
     });
   }
 
@@ -1327,7 +1417,7 @@
             var full = dirPath + "/" + base;
             apply(full);
             // 提示要显示真正写进框里的文件路径，而不是选中的目录
-            announcePicked(full);
+            announcePicked(full, true);
           } else {
             // 只选到目录：把目录填进去并提示补文件名，校验规则会引导用户补 .torrent
             apply(dirPath + "/");
@@ -1336,7 +1426,7 @@
           return;
         }
         apply(picked);
-        announcePicked(picked);
+        announcePicked(picked, true);
       }
       // 选到路径后的统一收尾：目录字段校验目录本身，文件字段校验所在目录能不能写
       function applyPicked(picked) {
@@ -1670,9 +1760,10 @@
         if (!emitted) { setInputValue(input, value); }
         else { verifyEmit(component, input, value); }
         closeMenu(input);
+        // 设置页字段只回填 + 同步 Pinia，不再立即调后端落盘：统一跟随弹窗上的
+        // 「保存 / 取消」。取消时 qBittorrent 配置保持原样；保存时 VueTorrent 自己提交。
         if (claimed.unchanged) { return; }
-        if (claimed.key) { persistPrefPath(claimed.key, value); }
-        else { reportUnclaimed(labelText, value); }
+        if (!claimed.key) { reportUnclaimed(labelText, value); }
       });
 
       var appendInner = el.querySelector ? el.querySelector(".v-field__append-inner") : null;
@@ -1779,9 +1870,9 @@
       var claimed = syncPreferenceField(before, value, labelText);
       setInputValue(input, value);
       closeMenu(input);
+      // 同上：设置页字段只回填，不立即落盘，跟随「保存 / 取消」。
       if (claimed.unchanged) { return; }
-      if (claimed.key) { persistPrefPath(claimed.key, value); }
-      else { reportUnclaimed(labelText, value); }
+      if (!claimed.key) { reportUnclaimed(labelText, value); }
     });
     var appendInner = field.querySelector(".v-field__append-inner");
     if (appendInner) {
@@ -1967,16 +2058,49 @@
     scanAll();
     walkVueTorrent();
     probeHost();
-    // 授权回调页在拿不到 opener 时会把结果暂存，这里补一次提示（不自动填，避免填错字段）
-    try {
-      var last = window.sessionStorage.getItem("qbPickLastResult");
-      if (last) {
-        window.sessionStorage.removeItem("qbPickLastResult");
-        var parsed = JSON.parse(last);
-        if (parsed && parsed.paths && parsed.paths.length) {
-          toast("info", "上次选择的目录：" + parsed.paths[0]);
+    // 授权回调页在拿不到 opener 时把结果暂存到 localStorage（跨标签页可读，带时间戳），
+    // 旧版写在 sessionStorage 的也兼容读一次；读到即删并补一条提示（不自动填，避免填错字段）。
+    function consumePickLastResult() {
+      try {
+        function parseStored(raw, fromLocal) {
+          var parsed = null;
+          try { parsed = JSON.parse(raw); } catch (e) { parsed = null; }
+          if (!parsed || typeof parsed !== "object") { return null; }
+          // 新格式 {at, payload}；旧格式直接是 payload
+          var payload = (parsed.payload && typeof parsed.payload === "object") ? parsed.payload : parsed;
+          var at = (typeof parsed.at === "number") ? parsed.at : 0;
+          // 过期的 localStorage 暂存视为无效（超过 10 分钟），但不影响 sessionStorage 备份
+          if (fromLocal && at && (Date.now() - at > 10 * 60 * 1000)) { return null; }
+          var paths = payload && payload.paths;
+          if (Object.prototype.toString.call(paths) === "[object Array]" && paths.length) { return paths; }
+          return null;
         }
-      }
+        var rawLocal = null, rawSess = null;
+        try { rawLocal = window.localStorage.getItem("qbPickLastResult"); } catch (e) {}
+        try { rawSess = window.sessionStorage.getItem("qbPickLastResult"); } catch (e) {}
+        if (rawLocal) {
+          var pathsLocal = parseStored(rawLocal, true);
+          // 无论有效、过期还是格式损坏，都只清掉 localStorage 这一份
+          try { window.localStorage.removeItem("qbPickLastResult"); } catch (e) {}
+          if (pathsLocal) {
+            try { window.sessionStorage.removeItem("qbPickLastResult"); } catch (e) {}
+            toast("info", "上次选择的目录：" + pathsLocal[0]);
+            return;
+          }
+        }
+        // localStorage 缺失或已过期/损坏时，再尝试旧版 sessionStorage 备份
+        if (rawSess) {
+          var pathsSess = parseStored(rawSess, false);
+          try { window.sessionStorage.removeItem("qbPickLastResult"); } catch (e) {}
+          if (pathsSess) { toast("info", "上次选择的目录：" + pathsSess[0]); }
+        }
+      } catch (e) {}
+    }
+    consumePickLastResult();
+    try {
+      window.addEventListener("storage", function (ev) {
+        if (ev && ev.key === "qbPickLastResult") { consumePickLastResult(); }
+      });
     } catch (e) {}
     try {
       var mo = new MutationObserver(function () { scheduleScan(); });
@@ -1996,6 +2120,7 @@
       document.addEventListener("focusin", function () {
         scheduleScan();
         scheduleVueWalk();
+        consumePickLastResult();
       }, true);
       document.addEventListener("click", function () { scheduleVueWalk(); }, true);
     } catch (e) {}
@@ -2061,6 +2186,26 @@
     return null;
   }
 
+  // 未完成目录的跟随规则必须与后端 gateway/api.go 的 followTempPath 一致：
+  // 只有「未完成目录开关打开」且「现有 temp_path 正好等于 旧保存路径 + /temp」
+  // 才跟随新保存路径改写；用户单独指定过的自定义未完成目录一律不动。
+  function tempFollowValue(savePath) {
+    return String(savePath == null ? "" : savePath).replace(/\/+$/, "") + "/temp";
+  }
+
+  function syncTempPathForSave(prefs, oldSave, newSave) {
+    try {
+      if (!prefs || !prefs.temp_path_enabled) { return false; }
+      var cur = String(prefs.temp_path == null ? "" : prefs.temp_path);
+      if (!samePath(cur, tempFollowValue(oldSave))) { return false; }
+      prefs.temp_path = tempFollowValue(newSave);
+      return true;
+    } catch (e) {
+      debug("syncTempPathForSave failed", e);
+      return false;
+    }
+  }
+
   function syncPreferences(path) {
     var stores = vuePiniaStores();
     if (!stores) { return false; }
@@ -2068,10 +2213,10 @@
     try { st = stores.get("preferences"); } catch (e) {}
     if (!st || !st.preferences) { return false; }
     try {
+      var oldSave = st.preferences.save_path;
+      // 先按旧保存路径判断是否跟随，再写入新路径（顺序不能反）
+      syncTempPathForSave(st.preferences, oldSave, path);
       st.preferences.save_path = path;
-      if (st.preferences.temp_path_enabled) {
-        st.preferences.temp_path = path.replace(/\/+$/, "") + "/temp";
-      }
       return true;
     } catch (e) {
       debug("syncPreferences failed", e);
@@ -2199,7 +2344,12 @@
       var stores = vuePiniaStores();
       var st = stores ? stores.get("preferences") : null;
       var p = st && st.preferences ? st.preferences : null;
-      if (p) { p[claimed.key] = newValue; }
+      if (p) {
+        // 设置页里改了保存路径、而未完成目录本来就在跟随旧保存路径时，同步改写
+        // Pinia 里的 temp_path（规则与后端 followTempPath 一致）；自定义的不动。
+        if (claimed.key === "save_path") { syncTempPathForSave(p, p.save_path, newValue); }
+        p[claimed.key] = newValue;
+      }
       // 记下最近一次真正用过的目录：取消勾选后清空了 store，重新勾选时要靠它回填
       // 新旧两套备份键都要记（2.38 旧界面用旧键，2.39 新界面用新键）。
       if (claimed.key === "export_dir" || claimed.key === "export_dir_fin" ||
@@ -2337,9 +2487,9 @@
     }
   }
 
-  // 设置页的路径偏好（默认保存路径、.torrent 复制目录等）选完后，直接把
-  // 结果写进 qBittorrent：路径先落盘并实时应用，不依赖用户随后点「保存」。
-  // Pinia / DOM 同步仍要做——那决定界面上显示的值和保存时提交的值。
+  // 单字段立即落盘辅助：设置页字段已改为只回填 + 随「保存」提交，不再调用这里；
+  // 保留给需要在非设置页场景立即写单个路径偏好的调用方（标题栏改默认目录走
+  // writeSavePath /api/set-save-path，不依赖本函数）。
   // 同一时间只允许一个写路径请求在飞：用户连点两次目录按钮时，第二次请求
   // 可能与第一次交错到达（改不同设置或同一设置的两个值），后到的覆盖先到的。
   // 用 key 作为闸门：同一键上一次还没返回，就先忽略这次的重复点击。

@@ -140,28 +140,33 @@ func (gw *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) bool {
 
 	// 5.4) 免登录模式下替用户接管 qBittorrent 的登录/注销。
 	//
-	// 网关已经用 Web API Key 完成鉴权，浏览器的「登录状态」在这个模式下没有
-	// 意义。但 VueTorrent 点「注销」后会弹登录框，点右上角 ×关闭也会发一次
-	// POST auth/login；一旦转发，qBittorrent 会按失败登录计一次（默认 5 次
-	// 就封 IP，连回环地址一起封），用户点几下就把自己锁在门外。
-	// 所以只要 Key 可用，这两个端点就地处理，绝不转给 qBittorrent。
+	// 网关已经用 Web API Key 完成鉴权，但原生 WebUI 的根页面仍依赖真实 SID 会话：
+	// 只回伪造的 200 Ok. 而不下发 Set-Cookie: SID，登录后刷新仍会停在登录页。
+	// 因此带非空 username/password 的 POST auth/login 必须转发给 qBittorrent 做
+	// 真实校验并透传 SID Cookie；只有空凭据（VueTorrent 关闭登录框/注销误触）
+	// 才由网关就地应答，避免被 qBittorrent 记为一次失败登录（默认 5 次封 IP，
+	// 连回环地址一起封）。注销仍就地吞掉，避免 VueTorrent 被踢回登录页。
 	if r.Method == http.MethodPost {
-		// 必须只按路径判定：VueTorrent 把 username/password 放在 query 里，
-		// 直接用 path 比对会因 "?username=..." 后缀失配，拦截形同不存在。
 		if p := pathOnly(path); p == qbtLoginPath || p == qbtLogoutPath {
 			if gw.usableWebAPIKey() != "" {
 				if p == qbtLoginPath {
-					logf("免登录模式下接管 POST %s：不转发，避免被记为一次失败登录", p)
-					writeTokenLoginOK(w)
+					if loginRequestHasCredentials(r) {
+						logf("POST %s 携带账号密码：转发给 qBittorrent 完成真实登录并透传 SID Cookie", p)
+					} else {
+						logf("免登录模式下接管空凭据 POST %s：不转发，避免被记为一次失败登录", p)
+						writeTokenLoginOK(w)
+						return false
+					}
 				} else {
 					logf("免登录模式下接管 POST %s：只清前端状态，不转发", p)
 					writeTokenLogoutNoop(w)
+					return false
 				}
-				return false
+			} else {
+				// 走到这里说明 Key 不可用（缺失/被拒/熔断中）。此时必须先让用户能用密码
+				// 登进来，转发是正确的；但 p 这条会明确告诉排障者「失败计数不是网关代答失败」。
+				logf("Web API Key 当前不可用，%s 仍转给 qBittorrent（本次登录若失败会计入封禁次数）", p)
 			}
-			// 走到这里说明 Key 不可用（缺失/被拒/熔断中）。此时必须先让用户能用密码
-			// 登进来，转发是正确的；但 p 这条会明确告诉排障者「失败计数不是网关代答失败」。
-			logf("Web API Key 当前不可用，%s 仍转给 qBittorrent（本次登录若失败会计入封禁次数）", p)
 		}
 	}
 
@@ -172,8 +177,11 @@ func (gw *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) bool {
 	isHome := gw.isHomePath(path)
 	cacheKey := r.Method + ":" + path
 	// 首页缓存的 key 带 UI 签名：用户在 WebUI 里切换备用 UI 后不会命中旧页面。
+	// 原生 WebUI（qBittorrent 5.3+）会根据 Cookie 会话分别返回 public 登录页与
+	// private 主页面，按路径缓存会把登录页永久缓存下来、登录成功后刷新仍是登录页，
+	// 因此原生 UI 的首页不缓存，只缓存不随会话变化的 VueTorrent 首页。
 	htmlKey := ""
-	if isHome {
+	if isHome && strings.HasPrefix(gw.uiSignature(), "true|") {
 		htmlKey = path + "|" + gw.uiSignature()
 	}
 
@@ -200,7 +208,7 @@ func (gw *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) bool {
 	}
 
 	// 8) 首页（注入后的完整 HTML）缓存命中。
-	if isHome {
+	if isHome && htmlKey != "" {
 		if cached := gw.htmlLookup(htmlKey); cached != nil {
 			h := w.Header()
 			h.Set("Content-Type", "text/html; charset=utf-8")
@@ -369,7 +377,7 @@ func (gw *Gateway) serveHTTP(w http.ResponseWriter, r *http.Request) bool {
 			data = gw.rewriteHTML(data)
 			// 只缓存真正改写过的 HTML：压缩态 body 一旦入缓存，
 			// 之后命中时会缺 Content-Encoding，页面必然乱码。
-			if isHome && resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			if isHome && htmlKey != "" && resp.StatusCode >= 200 && resp.StatusCode < 300 {
 				gw.htmlStore(htmlKey, data)
 			}
 		}

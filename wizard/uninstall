@@ -13,7 +13,7 @@
         "initValue": "keep",
         "options": [
           { "label": "保留数据（推荐）- 将来重新安装时可恢复", "value": "keep" },
-          { "label": "删除所有数据 - 此操作不可恢复！", "value": "delete" }
+          { "label": "删除应用数据（不可恢复）- 仅清除配置、任务列表与 RSS 等设置（@appdata）；已下载的文件保留在共享目录 @appshare/qbittorrent/downloads，不会被删除", "value": "delete" }
         ],
         "rules": [
           { "required": true, "message": "请选择数据保留选项" }

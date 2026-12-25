@@ -10,6 +10,10 @@ import (
 
 // gatewayUsage 同时列出新子命令形式与旧的 Python 位置参数形式。
 // cmd/main 目前仍在用旧形式拉起进程，切换二进制时不能要求脚本同步改动。
+// gatewayVersion 是 fpk 包版本（x.y.z-N），由 build.py 通过 -ldflags "-X main.gatewayVersion=..." 注入。
+// 启动日志和页面 window.__qbPkgVersion 都输出它，便于确认设备上实际生效的是哪一次构建。
+var gatewayVersion = "dev"
+
 const gatewayUsage = `用法:
   qbittorrent-gateway run <socket> <host> <port> [config]
   qbittorrent-gateway password-hash [<password>]

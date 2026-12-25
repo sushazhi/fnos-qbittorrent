@@ -96,6 +96,7 @@ type savePathResp struct {
 type mcpConfigResp struct {
 	Success        bool   `json:"success"`
 	Enabled        bool   `json:"enabled"`
+	Running        bool   `json:"running"`
 	Port           int    `json:"port"`
 	AllowDangerous bool   `json:"allowDangerous"`
 	APIKey         string `json:"apiKey"`
@@ -294,13 +295,37 @@ func (gw *Gateway) trimConvertPath(savePath, lang string) (string, error) {
 	if err != nil {
 		return "", err
 	}
+	return parseTrimConvertPath(raw)
+}
+
+// parseTrimConvertPath 解析 trim.file.convertPath 返回的 data。
+// 不同 fnOS 版本返回形态不同：有的包成 {status, result:[{semanticPath}]}，
+// 有的直接返回 [{semanticPath}] 数组。两种都要认，否则新系统上语义路径
+// 永远转换失败、静默降级成 /vol1/... 原始路径。
+func parseTrimConvertPath(raw json.RawMessage) (string, error) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return "", nil
+	}
+	if trimmed[0] == '[' {
+		var items []struct {
+			SemanticPath string `json:"semanticPath"`
+		}
+		if err := json.Unmarshal(trimmed, &items); err != nil {
+			return "", err
+		}
+		if len(items) == 0 {
+			return "", nil
+		}
+		return items[0].SemanticPath, nil
+	}
 	var data struct {
 		Status int `json:"status"`
 		Result []struct {
 			SemanticPath string `json:"semanticPath"`
 		} `json:"result"`
 	}
-	if err := json.Unmarshal(raw, &data); err != nil {
+	if err := json.Unmarshal(trimmed, &data); err != nil {
 		return "", err
 	}
 	if data.Status != 0 || len(data.Result) == 0 {
@@ -1386,6 +1411,7 @@ func (gw *Gateway) handleMCPConfig(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, mcpConfigResp{
 			Success:        true,
 			Enabled:        cfg.enabled,
+			Running:        gw.mcp != nil && gw.mcp.Running(),
 			Port:           port,
 			AllowDangerous: cfg.allowDangerous,
 			// Web API Key 由前端「复制」按钮使用，只发给同源 + 带 token 的请求

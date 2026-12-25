@@ -38,21 +38,61 @@ fi
 
 echo "正在应用 qBittorrent 配置..."
 
-UI_TYPE="${wizard_ui_type:-vuetorrent}"
-echo "界面类型: $UI_TYPE"
+# 读当前配置里的 UI 类型（[WebUI] 段裸键优先，回退历史 WebUI\ 写法）。
+# 保存密码/其它设置时，如果用户没有改界面类型（wizard_ui_type 缺失，或与现值
+# 相同），必须保留配置里的现值；此前 wizard_ui_type 缺失会默认成 vuetorrent，
+# 把已切到原生 WebUI 的用户又强制改回去。
+_read_current_alt_ui() {
+    awk '
+        {
+            if ($0 ~ /^\[/) { in_webui = ($0 == "[WebUI]"); next }
+            if (in_webui && index($0, "AlternativeUIEnabled=") == 1) {
+                v = substr($0, length("AlternativeUIEnabled=") + 1)
+            }
+            if (index($0, "WebUI\\AlternativeUIEnabled=") == 1) {
+                v = substr($0, length("WebUI\\AlternativeUIEnabled=") + 1)
+            }
+        }
+        END { if (v != "") print v }
+    ' "$1" 2>/dev/null
+}
 
+CURRENT_ALT_UI=""
+if [ -f "$CONFIG_FILE" ]; then
+    CURRENT_ALT_UI=$(_read_current_alt_ui "$CONFIG_FILE")
+fi
+
+UI_TYPE="${wizard_ui_type:-}"
+REQ_ALT_UI=""
 case "$UI_TYPE" in
-    vuetorrent)
-        ALT_UI_ENABLED="true"
-        ;;
-    native)
-        ALT_UI_ENABLED="false"
+    vuetorrent) REQ_ALT_UI="true" ;;
+    native)     REQ_ALT_UI="false" ;;
+    "")
+        echo "界面类型: 保持当前配置"
         ;;
     *)
-        echo "警告：未知的UI类型 $UI_TYPE，使用默认值 vuetorrent"
-        ALT_UI_ENABLED="true"
+        echo "警告：未知的UI类型 $UI_TYPE，保持当前配置"
         ;;
 esac
+
+UI_CHANGED=0
+if [ -n "$REQ_ALT_UI" ]; then
+    if [ "$REQ_ALT_UI" = "$CURRENT_ALT_UI" ]; then
+        ALT_UI_ENABLED="$CURRENT_ALT_UI"
+        echo "界面类型: 保持当前配置（$UI_TYPE）"
+    else
+        ALT_UI_ENABLED="$REQ_ALT_UI"
+        UI_CHANGED=1
+        echo "界面类型: $UI_TYPE"
+    fi
+elif [ -n "$CURRENT_ALT_UI" ]; then
+    ALT_UI_ENABLED="$CURRENT_ALT_UI"
+else
+    # 配置文件里没有这个键（首次创建）：按默认 VueTorrent 写入。
+    ALT_UI_ENABLED="true"
+    UI_CHANGED=1
+    echo "界面类型: vuetorrent（默认）"
+fi
 WEBUI_ADDRESS="0.0.0.0"
 # 缺键时补的默认值：true = 「不跳过本机认证」（界面上的取消勾选）。
 # 免登录由网关的 Web API Key 完成，不再需要把 8080 对本机所有进程敞开；
@@ -144,7 +184,7 @@ if [ -f "$CONFIG_FILE" ]; then
     # 键：保存显示成功，界面纹丝不动（静默失效）。
     # 现在两种写法都改：有 [WebUI] 段就改段内裸键，并清掉段内的 WebUI\ 死键；
     # 纯历史配置继续改带前缀的键。缺键补进各自所在的段，绝不追加到文件末尾。
-    awk -v alt_ui="${ALT_UI_ENABLED}" -v addr="${WEBUI_ADDRESS}" -v lha="${LOCALHOST_AUTH}" \
+    awk -v alt_ui="${ALT_UI_ENABLED}" -v ui_changed="${UI_CHANGED}" -v addr="${WEBUI_ADDRESS}" -v lha="${LOCALHOST_AUTH}" \
         -v wizard_user="${APPLY_USERNAME}" -v wizard_pass="${APPLY_PASS_HASH}" \
         -v root="${TRIM_APPDEST}/ui/vuetorrent" '
         function flush_webui() {
@@ -153,7 +193,7 @@ if [ -f "$CONFIG_FILE" ]; then
             if (!w_lha)  { print "LocalHostAuth=" lha; w_lha = 1 }
             if (!w_user && wizard_user != "") { print "Username=" wizard_user; w_user = 1 }
             if (!w_pass && wizard_pass != "") { print "Password_PBKDF2=" wizard_pass; w_pass = 1 }
-            if (alt_ui == "true" && !w_root) { print "RootFolder=" root; w_root = 1 }
+            if (ui_changed == "1" && alt_ui == "true" && !w_root) { print "RootFolder=" root; w_root = 1 }
         }
         # 只有纯历史配置（没有 [WebUI] 段）才继续补 WebUI\ 前缀键：
         # 5.x 配置里补这种键会被 qBittorrent 当成无效键，越写越乱。
@@ -164,7 +204,7 @@ if [ -f "$CONFIG_FILE" ]; then
             if (!p_lha)  { print "WebUI\\LocalHostAuth=" lha; p_lha = 1 }
             if (!p_user && wizard_user != "") { print "WebUI\\Username=" wizard_user; p_user = 1 }
             if (!p_pass && wizard_pass != "") { print "WebUI\\Password_PBKDF2=" wizard_pass; p_pass = 1 }
-            if (alt_ui == "true" && !p_root) { print "WebUI\\RootFolder=" root; p_root = 1 }
+            if (ui_changed == "1" && alt_ui == "true" && !p_root) { print "WebUI\\RootFolder=" root; p_root = 1 }
         }
         # 第一遍（文件传两次）：先摸清有哪些段，决定缺键该补到哪个段
         NR == FNR {
@@ -192,7 +232,11 @@ if [ -f "$CONFIG_FILE" ]; then
                 # 段内的 WebUI\xxx 会被解析成 WebUI\WebUI\xxx，是死键，清掉
                 if ($0 ~ /^[ \t]*WebUI\\/) { next }
                 if ($0 ~ /^[ \t]*AlternativeUIEnabled=/) {
-                    if (!w_alt) { print "AlternativeUIEnabled=" alt_ui; w_alt = 1 }
+                    if (!w_alt) {
+                        if (ui_changed == "1") print "AlternativeUIEnabled=" alt_ui
+                        else print $0
+                        w_alt = 1
+                    }
                     next
                 }
                 if ($0 ~ /^[ \t]*Address=/) {
@@ -224,7 +268,7 @@ if [ -f "$CONFIG_FILE" ]; then
                 }
                 if ($0 ~ /^[ \t]*RootFolder=/) {
                     if (!w_root) {
-                        if (alt_ui == "true") print "RootFolder=" root
+                        if (ui_changed == "1" && alt_ui == "true") print "RootFolder=" root
                         else print $0
                         w_root = 1
                     }
@@ -235,7 +279,11 @@ if [ -f "$CONFIG_FILE" ]; then
             # ---- [Preferences] 段内的历史写法（WebUI\xxx）----
             if (in_pref) {
                 if ($0 ~ /^WebUI\\AlternativeUIEnabled=/) {
-                    if (!p_alt) { print "WebUI\\AlternativeUIEnabled=" alt_ui; p_alt = 1 }
+                    if (!p_alt) {
+                        if (ui_changed == "1") print "WebUI\\AlternativeUIEnabled=" alt_ui
+                        else print $0
+                        p_alt = 1
+                    }
                     next
                 }
                 if ($0 ~ /^WebUI\\Address=/) {
@@ -264,7 +312,7 @@ if [ -f "$CONFIG_FILE" ]; then
                 }
                 if ($0 ~ /^WebUI\\RootFolder=/) {
                     if (!p_root) {
-                        if (alt_ui == "true") print "WebUI\\RootFolder=" root
+                        if (ui_changed == "1" && alt_ui == "true") print "WebUI\\RootFolder=" root
                         else print $0
                         p_root = 1
                     }

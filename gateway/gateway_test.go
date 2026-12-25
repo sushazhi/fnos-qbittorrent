@@ -1703,3 +1703,38 @@ func TestSetSavePathKeepsCustomTempPath(t *testing.T) {
 		t.Fatalf("配置里的未完成目录被改坏了: %s", data)
 	}
 }
+
+// TestNativeWebUIHomeNotCachedAcrossSessions 覆盖原生 WebUI（5.3+）的登录流程：
+// 未登录时首页是 public 登录页，带 SID Cookie 后同一路径返回 private 主页面。
+// 首页缓存若按路径缓存会把登录页永久留下，登录成功后刷新仍停在登录页。
+func TestNativeWebUIHomeNotCachedAcrossSessions(t *testing.T) {
+	var hits int32
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&hits, 1)
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if strings.Contains(r.Header.Get("Cookie"), "QBT_SID_8080=") {
+			_, _ = w.Write([]byte("<html><body>private-app</body></html>"))
+			return
+		}
+		_, _ = w.Write([]byte("<html><body>login-form</body></html>"))
+	}))
+	defer upstream.Close()
+
+	cfg := filepath.Join(t.TempDir(), "qBittorrent.conf")
+	if err := os.WriteFile(cfg, []byte("[WebUI]\nAlternativeUIEnabled=false\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	gw := newTestGW(t, upstream.URL, cfg)
+
+	w := serve(gw, newReq("GET", appPrefix+"/", nil))
+	if !strings.Contains(w.Body.String(), "login-form") {
+		t.Fatalf("未登录首页应为登录页（hits=%d, code=%d）: %s", atomic.LoadInt32(&hits), w.Code, w.Body.String())
+	}
+
+	r := newReq("GET", appPrefix+"/", nil)
+	r.Header.Set("Cookie", "QBT_SID_8080=abc")
+	w = serve(gw, r)
+	if !strings.Contains(w.Body.String(), "private-app") {
+		t.Fatalf("带 SID Cookie 后应返回 private 主页面，仍是缓存登录页: %s", w.Body.String())
+	}
+}

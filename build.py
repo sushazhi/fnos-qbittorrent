@@ -23,6 +23,7 @@ import os
 import platform
 import re
 import shutil
+import struct
 import subprocess
 import sys
 import tarfile
@@ -349,6 +350,31 @@ def _verify_exe(path):
     return f"缺少可执行文件头（前 4 字节 {head!r}，通常是代理返回的 HTML 错误页）"
 
 
+def _verify_png_icon(path, expect_w, expect_h, require_rgba=False):
+    """校验 PNG 图标的 IHDR：尺寸（可选再加 RGBA colorType 6）。
+
+    通过返回 None，失败返回中文原因；与其它校验器一致，不抛异常。
+    """
+    if not os.path.exists(path):
+        return "文件不存在"
+    try:
+        with open(path, "rb") as f:
+            head = f.read(26)
+    except OSError as e:
+        return f"读取失败: {e}"
+    if len(head) < 26 or head[:8] != b"\x89PNG\r\n\x1a\n":
+        return "不是有效的 PNG 文件（缺少 PNG 魔数）"
+    w, h = struct.unpack(">II", head[16:24])
+    bit_depth, color_type = head[24], head[25]
+    if (w, h) != (expect_w, expect_h):
+        return f"尺寸不符：期望 {expect_w}×{expect_h}，实际 {w}×{h}"
+    if bit_depth != 8:
+        return f"位深不符：期望 8 bit，实际 {bit_depth} bit"
+    if require_rgba and color_type != 6:
+        return f"色彩类型不符：期望 RGBA（colorType 6），实际 colorType {color_type}"
+    return None
+
+
 # 类型 -> 校验器。raw 表示不校验内容（保留给未来可能的其它下载）
 _VERIFIERS = {"elf": _verify_elf, "zip": _verify_zip, "text": _verify_text,
               "exe": _verify_exe}
@@ -665,7 +691,7 @@ def check_qbt_contract_keys(nox_path):
     log("    后果是「设置保存成功但不生效」；请确认新键名后更新 gateway/api.go 的别名表。", "yellow")
 
 
-def build_go_binaries(arch, build_dir):
+def build_go_binaries(arch, build_dir, app_version="dev"):
     """为 fpk 交叉编译两个 Go 二进制（网关代理 + MCP 服务）。
 
     代理与 MCP 都由 Go 实现（见 gateway/），旧 Python 版 gateway-proxy.py /
@@ -691,8 +717,13 @@ def build_go_binaries(arch, build_dir):
     ]
     for name, pkg in targets:
         out = os.path.join(bin_dir, name)
+        # 网关二进制注入包版本：启动日志与页面 window.__qbPkgVersion 可确认设备上生效的构建
+        ldflags = "-s -w"
+        if pkg == ".":
+            # GOFLAGS=-trimpath 下链接器只认 main.<var>（完整 module 路径会让 -X 静默不生效）
+            ldflags += f" -X main.gatewayVersion={app_version}"
         proc = subprocess.run(
-            [go, "build", "-ldflags", "-s -w", "-o", out, pkg],
+            [go, "build", "-ldflags", ldflags, "-o", out, pkg],
             cwd=GO_GATEWAY_SRC, env=env, capture_output=True, text=True,
         )
         if proc.returncode != 0:
@@ -1085,9 +1116,19 @@ def main():
         if os.path.isdir(src):
             copy_tree(src, os.path.join(BUILD_DIR, sub))
     update_manifest(BUILD_DIR, app_version, arch)
+    # 根目录图标 IHDR 校验：ICON.PNG 1024×1024；ICON_256.PNG 256×256 且为 RGBA。
+    # 校验不过直接中止打包，避免把错误尺寸/索引色图标带进 fpk。
+    ICON_CHECKS = {
+        "ICON.PNG": (1024, 1024, False),
+        "ICON_256.PNG": (256, 256, True),
+    }
     for icon in ["ICON.PNG", "ICON_256.PNG"]:
         p = os.path.join(PROJECT_DIR, icon)
         if os.path.exists(p):
+            err = _verify_png_icon(p, *ICON_CHECKS[icon])
+            if err:
+                log(f"ERROR: 图标 {icon} 校验失败：{err}", "red")
+                sys.exit(1)
             shutil.copy2(p, BUILD_DIR)
     # 复制许可证与第三方许可说明，随 fpk 分发以满足 GPL-2.0 / MIT 合规要求
     for lic in ["LICENSE", "THIRD_PARTY_LICENSES.md"]:
@@ -1134,7 +1175,7 @@ def main():
     check_qbt_contract_keys(daemon_target)
 
     # Go 二进制（网关代理 + MCP 服务；Python 版已全部移除）
-    build_go_binaries(arch, BUILD_DIR)
+    build_go_binaries(arch, BUILD_DIR, app_version)
 
     # [4/5] VueTorrent
     log("[4/5] Preparing VueTorrent WebUI...", "yellow")

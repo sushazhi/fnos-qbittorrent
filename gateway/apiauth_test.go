@@ -36,6 +36,11 @@ func TestProxyInjectsWebAPIKeyForQbtAPI(t *testing.T) {
 			w.WriteHeader(http.StatusForbidden)
 			return
 		}
+		if r.URL.Path == "/api/v2/auth/login" {
+			http.SetCookie(w, &http.Cookie{Name: "SID", Value: "native-sid-123", Path: "/", HttpOnly: true})
+			_, _ = io.WriteString(w, "Ok.")
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 	}))
 	defer upstream.Close()
@@ -61,10 +66,15 @@ func TestProxyInjectsWebAPIKeyForQbtAPI(t *testing.T) {
 		t.Fatalf("静态资源状态 = %d", w.Code)
 	}
 
-	// 3) auth/login：Key 可用时由网关接手，不转发（否则失败登录会被记账）。
+	// 3) auth/login：带非空账号密码时必须转发给 qBittorrent 完成真实登录，
+	//    并透传 SID Cookie；否则原生 WebUI 刷新根页面时仍停在登录页。
 	r = newReq("POST", appPrefix+"/api/v2/auth/login", strings.NewReader("username=admin&password=x"))
-	if w := serve(gw, r); w.Code != http.StatusOK {
+	w := serve(gw, r)
+	if w.Code != http.StatusOK {
 		t.Fatalf("auth/login 状态 = %d", w.Code)
+	}
+	if c := w.Result().Cookies(); len(c) == 0 || c[0].Name != "SID" || c[0].Value != "native-sid-123" {
+		t.Fatalf("原生登录应透传上游 SID Cookie，got %v", c)
 	}
 
 	mu.Lock()
@@ -87,8 +97,10 @@ func TestProxyInjectsWebAPIKeyForQbtAPI(t *testing.T) {
 	if apiReq == nil || staticReq == nil {
 		t.Fatalf("上游没有收到全部请求: %+v", seen)
 	}
-	if authReq != nil {
-		t.Errorf("auth/login 不该转发给 qBittorrent，got %+v", authReq)
+	if authReq == nil {
+		t.Errorf("携带账号密码的 auth/login 必须转发给 qBittorrent，got %+v", seen)
+	} else if authReq.auth != "" {
+		t.Errorf("auth/login 是账号密码认证，不应注入 Bearer Key，got %q", authReq.auth)
 	}
 	if apiReq.auth != "Bearer qbt_testkey" {
 		t.Errorf("API 请求的 Authorization = %q，应为网关自己的 Key", apiReq.auth)
@@ -155,14 +167,14 @@ func TestBrowserAuthKeyScopes(t *testing.T) {
 	gw.keyAuth.mu.Unlock()
 
 	cases := map[string]string{
-		"/api/v2/torrents/info":  "qbt_scoped",
-		"/api/v2/sync/maindata":  "qbt_scoped",
-		"/api/v2/auth/login":     "",
-		"/api/v2/auth/logout":    "",
-		"/assets/app.js":         "",
-		"/":                      "",
-		"/api/set-save-path":     "",
-		"/api/v2x/not-an-api":    "",
+		"/api/v2/torrents/info": "qbt_scoped",
+		"/api/v2/sync/maindata": "qbt_scoped",
+		"/api/v2/auth/login":    "",
+		"/api/v2/auth/logout":   "",
+		"/assets/app.js":        "",
+		"/":                     "",
+		"/api/set-save-path":    "",
+		"/api/v2x/not-an-api":   "",
 	}
 	for path, want := range cases {
 		if got := gw.browserAuthKey(path); got != want {
@@ -171,18 +183,35 @@ func TestBrowserAuthKeyScopes(t *testing.T) {
 	}
 }
 
-// TestAuthEndpointsOwnedByGateway 固定「免登录时登录页不会出现、也不会记失败」：
-// VueTorrent 注销后弹的登录框（点右上角 ×关闭也会发一次 auth/login）由网关就地
-// 应答，绝不能转到 qBittorrent —— 那边每失败一次就记一次，默认 5 次封 IP。
+// TestAuthEndpointsOwnedByGateway 固定「免登录时空凭据不记账、注销不被踢回登录页，
+// 但真实账号密码登录必须拿到 SID」：
+//   - VueTorrent 注销后弹的登录框，点右上角 ×关闭会发一次空凭据 auth/login；
+//     空凭据绝不能转发给 qBittorrent，否则失败一次记一次（默认 5 次封 IP）。
+//   - 原生 WebUI 的登录页必须转发给 qBittorrent 校验并透传 SID Cookie，否则刷新
+//     根页面时 qBittorrent 仍认为没有会话，会一直停在登录页。
 func TestAuthEndpointsOwnedByGateway(t *testing.T) {
 	var mu sync.Mutex
-	var seen []string
+	var loginBodies []string
+	logoutForwarded := false
 
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		mu.Lock()
-		seen = append(seen, r.Method+" "+r.URL.Path)
-		mu.Unlock()
-		w.WriteHeader(http.StatusOK)
+		switch r.URL.Path {
+		case "/api/v2/auth/login":
+			b, _ := io.ReadAll(r.Body)
+			mu.Lock()
+			loginBodies = append(loginBodies, string(b))
+			mu.Unlock()
+			http.SetCookie(w, &http.Cookie{Name: "SID", Value: "real-sid", Path: "/", HttpOnly: true})
+			w.Header().Set("Content-Type", "text/plain; charset=UTF-8")
+			_, _ = io.WriteString(w, "Ok.")
+		case "/api/v2/auth/logout":
+			mu.Lock()
+			logoutForwarded = true
+			mu.Unlock()
+			w.WriteHeader(http.StatusOK)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
 	}))
 	defer upstream.Close()
 
@@ -196,44 +225,59 @@ func TestAuthEndpointsOwnedByGateway(t *testing.T) {
 	gw.keyAuth.verifiedAt = time.Now()
 	gw.keyAuth.mu.Unlock()
 
-	// 空表单（用户点了关闭/直接确认）也必须回 Ok.
+	// 1) 空表单（VueTorrent 关闭登录框/直接确认）由网关就地应答，不转发、不发假 SID。
 	r := newReq("POST", appPrefix+"/api/v2/auth/login", strings.NewReader(""))
 	w := serve(gw, r)
 	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != "Ok." {
-		t.Fatalf("auth/login 应由网关应答 Ok.，got %d %q", w.Code, w.Body.String())
-	}
-	// 且不能顺手发一个假 SID：前端靠注入的 Bearer，不需要会话 cookie
-	r = newReq("POST", appPrefix+"/api/v2/auth/login", strings.NewReader("username=qbt&password=whatever"))
-	w = serve(gw, r)
-	if w.Code != http.StatusOK {
-		t.Fatalf("auth/login 状态 = %d", w.Code)
+		t.Fatalf("空凭据 auth/login 应由网关应答 Ok.，got %d %q", w.Code, w.Body.String())
 	}
 	if c := w.Result().Cookies(); len(c) != 0 {
-		t.Errorf("不应伪造会话 cookie，got %v", c)
+		t.Errorf("本地免登录应答不应伪造 SID，got %v", c)
+	}
+	// 显式空 username/password 同样属于空凭据（原生登录页未填直接确认）。
+	r = newReq("POST", appPrefix+"/api/v2/auth/login", strings.NewReader("username=&password="))
+	if w = serve(gw, r); w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != "Ok." {
+		t.Fatalf("空字段 auth/login 应由网关应答 Ok.，got %d %q", w.Code, w.Body.String())
 	}
 
-	// 真实 VueTorrent 把凭据放在 query 里（?username=..&password=..），
-	// 拦截必须只按路径判定，否则带查询串就漏过去、又被记一次失败。
+	// 2) 带非空账号密码（body）：必须转发 qBittorrent 并透传 SID Cookie。
+	body := "username=qbt&password=correct-horse"
+	r = newReq("POST", appPrefix+"/api/v2/auth/login", strings.NewReader(body))
+	w = serve(gw, r)
+	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != "Ok." {
+		t.Fatalf("带凭据 auth/login 状态/内容 = %d %q", w.Code, w.Body.String())
+	}
+	cookies := w.Result().Cookies()
+	if len(cookies) != 1 || cookies[0].Name != "SID" || cookies[0].Value != "real-sid" {
+		t.Fatalf("带凭据登录应透传 SID Cookie，got %v", cookies)
+	}
+
+	// 3) 旧版 VueTorrent 把凭据放在 query：同样属于真实登录，必须转发并透传 SID。
 	r = newReq("POST", appPrefix+"/api/v2/auth/login?username=qbt&password=x", nil)
 	w = serve(gw, r)
 	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != "Ok." {
-		t.Fatalf("带 query 的 auth/login 也必须由网关应答 Ok.，got %d %q", w.Code, w.Body.String())
+		t.Fatalf("带 query 凭据 auth/login 状态/内容 = %d %q", w.Code, w.Body.String())
+	}
+	if c := w.Result().Cookies(); len(c) != 1 || c[0].Name != "SID" {
+		t.Fatalf("带 query 凭据登录应透传 SID Cookie，got %v", c)
 	}
 
+	// 4) 注销仍由网关吞掉：VueTorrent 依赖这一点才不会被踢回登录页。
 	r = newReq("POST", appPrefix+"/api/v2/auth/logout", nil)
-	if w := serve(gw, r); w.Code != http.StatusOK {
+	if w = serve(gw, r); w.Code != http.StatusOK {
 		t.Fatalf("auth/logout 状态 = %d", w.Code)
 	}
 
 	mu.Lock()
 	defer mu.Unlock()
-	for _, s := range seen {
-		if strings.Contains(s, "/auth/") {
-			t.Fatalf("鉴权端点不应转发给 qBittorrent: %v", seen)
-		}
+	if len(loginBodies) != 2 {
+		t.Fatalf("应只转发 2 次带凭据登录，let alone 空凭据，got %d: %q", len(loginBodies), loginBodies)
 	}
-	if len(seen) == 0 {
-		t.Log("上游只收到探测请求（无鉴权端点），符合预期")
+	if loginBodies[0] != body {
+		t.Errorf("转发给 qBittorrent 的登录表单 body 被改写: got %q want %q", loginBodies[0], body)
+	}
+	if logoutForwarded {
+		t.Error("auth/logout 不应转发给 qBittorrent")
 	}
 }
 

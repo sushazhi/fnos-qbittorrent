@@ -173,9 +173,12 @@ func jsonStringLiteral(s string) []byte {
 // 页面内容就取不到 token，从而挡掉 CSRF（Python L425-427）。
 func (gw *Gateway) apiTokenTag() []byte {
 	lit := jsonStringLiteral(gw.apiToken)
-	out := make([]byte, 0, len(lit)+40)
+	ver := jsonStringLiteral(gatewayVersion)
+	out := make([]byte, 0, len(lit)+len(ver)+80)
 	out = append(out, "<script>window.__qbtToken="...)
 	out = append(out, lit...)
+	out = append(out, ";window.__qbPkgVersion="...)
+	out = append(out, ver...)
 	out = append(out, ";</script>"...)
 	return out
 }

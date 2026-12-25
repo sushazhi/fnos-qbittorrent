@@ -128,7 +128,28 @@ fi
 UI_TYPE="${wizard_ui_type:-vuetorrent}"
 
 # 获取下载目录配置
-SAVE_PATH="${wizard_save_path:-/vol1/@appshare/qbittorrent/downloads/}"
+# 共享路径可能不在 /vol1（多卷系统）：兜底目录按系统提供的 TRIM_DATA_SHARE_PATHS 推导，
+# 规则与 upgrade_init 一致 —— 取首段（冒号前第一项），为空才回落 /vol1。
+SHARE_DIR="${TRIM_DATA_SHARE_PATHS%%:*}"
+if ! echo "$SHARE_DIR" | grep -qE '^/vol[0-9]+/@appshare/'; then
+    SHARE_DIR="/vol1/@appshare/qbittorrent"
+fi
+DEFAULT_SAVE_PATH="${SHARE_DIR}/downloads/"
+
+WIZARD_SAVE_PATH="${wizard_save_path:-}"
+if [ -n "$WIZARD_SAVE_PATH" ]; then
+    SAVE_PATH="$WIZARD_SAVE_PATH"
+    # 向导值所在卷与系统共享路径所在卷不一致时，仅把开头的 /vol[0-9]+ 卷前缀
+    # 重映射到共享卷；TRIM_DATA_SHARE_PATHS 为空时保持原逻辑（不做重映射）。
+    TARGET_VOL=$(printf '%s' "$SHARE_DIR" | sed -E -n 's#^(/vol[0-9]+)/.*$#\1#p')
+    WIZARD_VOL=$(printf '%s' "$WIZARD_SAVE_PATH" | sed -E -n 's#^(/vol[0-9]+)/.*$#\1#p')
+    if [ -n "$WIZARD_VOL" ] && [ -n "$TARGET_VOL" ] && [ "$WIZARD_VOL" != "$TARGET_VOL" ]; then
+        SAVE_PATH=$(printf '%s' "$WIZARD_SAVE_PATH" | sed -E "s#^/vol[0-9]+/#$TARGET_VOL/#")
+        echo "下载目录卷前缀已按共享路径重映射: ${WIZARD_SAVE_PATH} -> ${SAVE_PATH}"
+    fi
+else
+    SAVE_PATH="$DEFAULT_SAVE_PATH"
+fi
 
 # ---------------------------------------------------------------------------
 # 迁移过来的配置：沿用旧配置里的下载目录
@@ -158,8 +179,8 @@ if [ -f "$MIGRATE_MARK" ] && [ -f "$CONFIG_FILE" ]; then
 fi
 
 if [ ! -d "$SAVE_PATH" ]; then
-    echo "Warning: save path not exists, fallback to /vol1/@appshare/qbittorrent/downloads/"
-    SAVE_PATH="/vol1/@appshare/qbittorrent/downloads/"
+    echo "Warning: save path not exists, fallback to ${DEFAULT_SAVE_PATH}"
+    SAVE_PATH="$DEFAULT_SAVE_PATH"
 fi
 
 echo "Configuring UI type: $UI_TYPE"
@@ -341,7 +362,7 @@ else
     OLD_USER=""
     OLD_PASS=""
     SHARE_DIR="${TRIM_DATA_SHARE_PATHS%%:*}"
-    if [ -z "$SHARE_DIR" ]; then
+    if ! echo "$SHARE_DIR" | grep -qE '^/vol[0-9]+/@appshare/'; then
         SHARE_DIR="/vol1/@appshare/qbittorrent"
     fi
     # 从残留配置里读单个 WebUI 键：同时认 [WebUI] 段内的裸键（qBittorrent 原生写法）

@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -74,6 +76,49 @@ func writeTokenLoginOK(w http.ResponseWriter) {
 	h.Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.WriteString(w, "Ok.")
+}
+
+// maxLoginCredentialBody 是判定「登录表单是否带凭据」时最多读取的 body 字节数。
+// 登录表单只有 username/password 两个字段，64 KiB 对正常请求绰绰有余；超过上限
+// 的请求不做本地接管，原样转发给 qBittorrent，避免误伤或把大 body 读进内存。
+const maxLoginCredentialBody = 64 << 10
+
+// loginRequestHasCredentials 判断这次 POST /api/v2/auth/login 是否携带了
+// 非空的 username 与 password。
+//
+// 原生 qBittorrent WebUI 的登录页（src/webui/www/public/scripts/login.js）和
+// VueTorrent 2.40 都通过 application/x-www-form-urlencoded 的 body 提交凭据；
+// 旧版 VueTorrent 也出现过把凭据放在 query 的写法，所以两处都要看。
+//
+// 读取 body 后必须原样放回 r.Body（并修正 ContentLength），后续转发才能把表单
+// 完整送到 qBittorrent。调用方只在「API Key 可用且路径是 auth/login」时调用。
+func loginRequestHasCredentials(r *http.Request) bool {
+	if r == nil {
+		return false
+	}
+	if q := r.URL.Query(); q.Get("username") != "" && q.Get("password") != "" {
+		return true
+	}
+	if r.Body == nil {
+		return false
+	}
+	orig := r.Body
+	data, err := io.ReadAll(io.LimitReader(orig, maxLoginCredentialBody+1))
+	// 无论是否命中，都把读到的前缀和剩余流拼回去，保证请求体不丢字节。
+	r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(data), orig))
+	if len(data) > maxLoginCredentialBody {
+		// 超大 body：不试图解析，保持原长度语义，交给上游自行处理。
+		return false
+	}
+	r.ContentLength = int64(len(data))
+	if err != nil && len(data) == 0 {
+		return false
+	}
+	vals, err := url.ParseQuery(string(data))
+	if err != nil {
+		return false
+	}
+	return vals.Get("username") != "" && vals.Get("password") != ""
 }
 
 // writeTokenLogoutNoop 吞掉「注销」：转给 qBittorrent 只会清掉会话并让前端
