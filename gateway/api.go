@@ -647,8 +647,8 @@ var prefEnableFlagOwners = func() map[string]string {
 
 // prefPathKeys 是允许经选择器落盘的路径类偏好白名单。
 var prefPathKeys = map[string]bool{
-	"save_path":      true,
-	"temp_path":      true,
+	"save_path":                         true,
+	"temp_path":                         true,
 	"torrent_files_backup_dir":          true,
 	"torrent_files_finished_backup_dir": true,
 }
