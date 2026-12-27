@@ -81,6 +81,13 @@ GITHUB_PROXIES = [
     "https://ghproxy.imciel.com/",
 ]
 
+# 下载超时（秒）：大文件（nox 70MB、VueTorrent zip、fpk）需要给足时间；
+# 小文本（LICENSE 这种几 KB 的 raw 文件）走代理经常「挂住不回」，
+# 每个源都等满 300 秒会让构建平白多耗十几分钟（一个代理挂了就串行 5 个）。
+# 按 kind 区分：text 给小超时，其余沿用原来的 300 秒兜底。
+DOWNLOAD_TIMEOUT_LARGE = 300
+DOWNLOAD_TIMEOUT_TEXT = 30
+
 QBT_API = "https://api.github.com/repos/userdocs/qbittorrent-nox-static/releases"
 VUE_API = "https://api.github.com/repos/VueTorrent/VueTorrent/releases/latest"
 
@@ -471,11 +478,14 @@ def download(url, out_file, description, component, version, force, use_proxy=Tr
         url_list = [url]
 
     last_err = ""
+    # 超时按文件类型区分：几 KB 的 LICENSE 被一个坏代理挂住 300s 太浪费，
+    # 大文件（nox/zip）仍然沿用大超时。
+    per_source_timeout = DOWNLOAD_TIMEOUT_TEXT if kind == "text" else DOWNLOAD_TIMEOUT_LARGE
     for u in url_list:
         try:
             log(f"    Trying {u[:60]}...", "gray")
             req = urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0"})
-            with urllib.request.urlopen(req, timeout=300) as resp:
+            with urllib.request.urlopen(req, timeout=per_source_timeout) as resp:
                 data = resp.read()
             # 部分代理在失败时会返回 200 + 错误页/空内容。这里一律先落临时文件，
             # 校验通过后才原子替换到 out_file —— 坏内容永远不会出现在正式路径上，
@@ -507,6 +517,39 @@ def download(url, out_file, description, component, version, force, use_proxy=Tr
             _remove_quiet(tmp_file)
     _remove_quiet(tmp_file)
     log(f"  ERROR: Failed to download {description}: {last_err}", "red")
+    return False
+
+
+def fetch_vuetorrent_license(vue_ver, vue_target, force=False):
+    """给解压出来的 VueTorrent 目录补上 LICENSE（MIT 声明）。
+
+    直接下载 raw.githubusercontent.com 上的 LICENSE 常被代理拖慢：每个 gh-proxy
+    可能挂住 300 秒，4 个代理串行就是十几分钟，且失败后只告警、包内会缺文件。
+    这里做两件事：
+      1. 优先复用之前成功下载并缓存过的同版本 LICENSE（BUILD_DIR 下的
+         vuetorrent-LICENSE-<ver>.txt，或已导入的 versions.json 同版本缓存文件）；
+      2. 没有缓存时再用短超时的 download() 去拉，成功后落一份缓存供下一架构直接复用。
+    """
+    dest = os.path.join(vue_target, "LICENSE")
+    cached = os.path.join(BUILD_DIR, f"vuetorrent-LICENSE-{vue_ver}.txt")
+    if not force and os.path.exists(cached) and verify_file(cached, "text") is None:
+        shutil.copy2(cached, dest)
+        log(f"  Using cached VueTorrent LICENSE {vue_ver}", "green")
+        return True
+    vue_license_url = f"https://raw.githubusercontent.com/VueTorrent/VueTorrent/v{vue_ver}/LICENSE"
+    if download(vue_license_url, dest, f"VueTorrent LICENSE {vue_ver}", "vuetorrent-license",
+                vue_ver, force, kind="text"):
+        # 缓存一份到 BUILD_DIR 根（不受 clean_build_dirs 影响），下一个架构直接复用
+        try:
+            shutil.copy2(dest, cached)
+        except OSError:
+            pass
+        return True
+    # 下载失败但构建目录 / 包内可能已有同版本 LICENSE（例如前一架构已放好）
+    if os.path.exists(dest) and verify_file(dest, "text") is None:
+        log("  Warning: LICENSE 下载失败，沿用已有同版本 LICENSE", "yellow")
+        return True
+    log("  Warning: 未能下载 VueTorrent LICENSE，fpk 内可能缺少 MIT 声明", "yellow")
     return False
 
 
@@ -1200,11 +1243,7 @@ def main():
         if os.path.exists(screenshots):
             shutil.rmtree(screenshots, ignore_errors=True)
         # 保留 VueTorrent 的 MIT 许可证文本（MIT 要求随分发保留版权与许可声明）
-        vue_license_url = f"https://raw.githubusercontent.com/VueTorrent/VueTorrent/v{vue_ver}/LICENSE"
-        if not download(vue_license_url, os.path.join(vue_target, "LICENSE"),
-                       f"VueTorrent LICENSE {vue_ver}", "vuetorrent-license", vue_ver, force,
-                       kind="text"):
-            log("  Warning: 未能下载 VueTorrent LICENSE，fpk 内可能缺少 MIT 声明", "yellow")
+        fetch_vuetorrent_license(vue_ver, vue_target, force)
         log("  VueTorrent ready", "green")
 
     # [5/5] 构建 fpk
