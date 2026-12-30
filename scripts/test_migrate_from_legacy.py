@@ -452,9 +452,12 @@ def scenario_update_with_stale_wizard_save_path():
     sb3 = new_sandbox(with_old=False)
     bin_dir = os.path.join(sb3["appdest"], "bin")
     os.makedirs(bin_dir, exist_ok=True)
-    stub = os.path.join(bin_dir, "qbittorrent-gateway-amd64")
-    write(stub, "#!/bin/sh\ncat >/dev/null\nprintf 'pbkdf2-stub'\n")
-    os.chmod(stub, 0o755)
+    # install_callback 按 uname -m 选网关二进制名（CI 的 arm64 作业跑在 aarch64 runner 上），
+    # 两种架构名都要放桩，否则在 arm 机器上选不到桩 → 哈希为空 → 按真实错误退出 1。
+    for arch in ("amd64", "arm64"):
+        stub = os.path.join(bin_dir, "qbittorrent-gateway-%s" % arch)
+        write(stub, "#!/bin/sh\ncat >/dev/null\nprintf 'pbkdf2-stub'\n")
+        os.chmod(stub, 0o755)
     shutil.copy2(INSTALL_INIT, os.path.join(sb3["cmddir"], "install_init"))
     shutil.copy2(INSTALL_CALLBACK, os.path.join(sb3["cmddir"], "install_callback"))
     r5 = run(sb3, program=os.path.join(sb3["cmddir"], "install_init"),
