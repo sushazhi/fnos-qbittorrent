@@ -20,9 +20,10 @@ PID_FILE="${TRIM_PKGTMP}/${APP_NAME}.pid"
 QBT_LOCK_OWNER_TAG="upgrade_init"
 
 # 备份到shares目录（fnOS卸载/升级时保留）
-# 共享路径可能不在 /vol1（多卷系统），优先使用系统提供的共享路径
+# 共享路径可能不在 /vol1（多卷系统），优先使用系统提供的共享路径；
+# 只接受 fnOS 共享目录形态（/volN/@appshare/...），否则回落默认路径（与 install_* 一致）。
 SHARE_DIR="${TRIM_DATA_SHARE_PATHS%%:*}"
-if [ -z "$SHARE_DIR" ]; then
+if ! echo "$SHARE_DIR" | grep -qE '^/vol[0-9]+/@appshare/'; then
     SHARE_DIR="/vol1/@appshare/qbittorrent"
 fi
 BACKUP_DIR="${SHARE_DIR}/.data_backup"

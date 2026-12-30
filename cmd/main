@@ -427,14 +427,22 @@ start)
         fi
         unset BOOT_RANDOM_PASS
 
+        # 兜底默认配置里的下载/临时目录：与 install_callback 同一口径 —— 多卷系统的
+        # 共享目录可能不在 /vol1，按 TRIM_DATA_SHARE_PATHS 推导并校验形态，异常才回落 /vol1。
+        SHARE_DIR="${TRIM_DATA_SHARE_PATHS:-}"
+        SHARE_DIR="${SHARE_DIR%%:*}"
+        if ! echo "$SHARE_DIR" | grep -qE '^/vol[0-9]+/@appshare/'; then
+            SHARE_DIR="/vol1/@appshare/qbittorrent"
+        fi
+
         # 默认配置按 qBittorrent 5.x 的写法生成：[WebUI] 段 + 裸键。
         # 5.x 读的键是 WebUI/<Key>，落到文件里就是 [WebUI] 段内的裸键；
         # [Preferences] + WebUI\xxx 是 4.x 写法，5.x 只在旧版本升级时靠
         # migrateWebUISettings() 迁一次，新建配置写成那样只能碰运气。
         cat > "$CONFIG_FILE" << EOF
 [BitTorrent]
-Session\DefaultSavePath=/vol1/@appshare/qbittorrent/downloads/
-Session\TempPath=/vol1/@appshare/qbittorrent/temp/
+Session\DefaultSavePath=${SHARE_DIR}/downloads/
+Session\TempPath=${SHARE_DIR}/temp/
 [Preferences]
 General\Locale=zh_CN
 [WebUI]

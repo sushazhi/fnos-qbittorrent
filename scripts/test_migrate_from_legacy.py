@@ -355,16 +355,144 @@ def scenario_install_callback_save_path():
     check("端口等其它键仍在", "Port=8080" in conf)
     check("RootFolder 指向新包", NEW_APP in conf, conf[:300])
 
-    # 没有迁移标记时：向导值正常生效（不能把普通安装也钉死在旧路径上）
+    # 没有迁移标记时：向导值没变 = 飞牛回放，仍沿用配置现值（不能被旧向导值冲掉）
     os.remove(os.path.join(sb["new"], MARKER))
     write(os.path.join(sb["new"], CONF_REL),
           "[BitTorrent]\nSession\\DefaultSavePath=%s\n[WebUI]\nPort=8080\n" % posix(migrated_dir))
     r2 = run(sb, program=os.path.join(sb["cmddir"], "install_callback"),
              extra_env={"wizard_save_path": wizard_dir})
     conf2 = read(os.path.join(sb["new"], CONF_REL))
-    check("无标记时向导值生效", "dl-wizard" in conf2, conf2[:300])
+    check("回放旧向导值不覆盖当前配置", "dl-migrated" in conf2 and "dl-wizard" not in conf2, conf2[:300])
     check("第二次 install_callback 退出码 0", r2.returncode == 0)
+
+    # 用户真的在向导里换了新目录：向导值生效（不能把向导入口整个废掉）
+    new_wizard_dir = os.path.join(sb["root"], "dl-wizard-new")
+    os.makedirs(new_wizard_dir, exist_ok=True)
+    r3 = run(sb, program=os.path.join(sb["cmddir"], "install_callback"),
+             extra_env={"wizard_save_path": new_wizard_dir})
+    conf3 = read(os.path.join(sb["new"], CONF_REL))
+    check("向导里新选的目录生效", "dl-wizard-new" in conf3, conf3[:300])
+    check("第三次 install_callback 退出码 0", r3.returncode == 0)
     cleanup(sb)
+
+
+def scenario_update_with_stale_wizard_save_path():
+    """真机事故：更新时向导带回的下载目录（/vol1/1000/Download）不存在，install_init 直接判安装失败。
+
+    目录不存在只能提示：真正决定下载目录的是 install_callback —— 现有配置里的目录
+    还在就沿用（别被应用中心回填的旧向导值冲掉），否则才回落默认目录；
+    install_init 不许再把更新挡在门外。
+    """
+    print("[场景10b] 向导带回的旧下载目录不存在：install_init 放行，install_callback 沿用现有目录")
+    missing = "/vol1/1000/Download"
+    sb = new_sandbox(with_old=False)
+    current_dir = os.path.join(sb["root"], "dl-current")
+    os.makedirs(current_dir, exist_ok=True)
+    write(os.path.join(sb["new"], CONF_REL), (
+        "[BitTorrent]\n"
+        "Session\\DefaultSavePath=%s\n" % posix(current_dir) +
+        "[WebUI]\n"
+        "Username=admin\n"
+        "Password_PBKDF2=@ByteArray(deadbeef)\n"
+        "Port=8080\n"
+        "AlternativeUIEnabled=true\n"
+    ))
+    shutil.copy2(INSTALL_INIT, os.path.join(sb["cmddir"], "install_init"))
+    shutil.copy2(INSTALL_CALLBACK, os.path.join(sb["cmddir"], "install_callback"))
+
+    r = run(sb, program=os.path.join(sb["cmddir"], "install_init"),
+            extra_env={"wizard_save_path": missing})
+    check("install_init 不再因目录不存在失败", r.returncode == 0, r.stdout + r.stderr)
+    check("安装日志留下警告便于排查", "不存在" in r.stdout and "继续安装" in r.stdout, r.stdout)
+
+    r2 = run(sb, program=os.path.join(sb["cmddir"], "install_callback"),
+             extra_env={"wizard_save_path": missing})
+    conf = read(os.path.join(sb["new"], CONF_REL))
+    check("install_callback 退出码 0", r2.returncode == 0, r2.stdout + r2.stderr)
+    check("沿用现有配置里仍在用的下载目录", "dl-current" in conf, conf[:400])
+    check("没有被向导旧值覆盖", "1000/Download" not in conf, conf[:400])
+
+    # 配置里的目录也没了（用户删了目录/换了卷）：回落默认目录，安装照常成功
+    shutil.rmtree(current_dir)
+    r3 = run(sb, program=os.path.join(sb["cmddir"], "install_callback"),
+             extra_env={"wizard_save_path": missing})
+    conf3 = read(os.path.join(sb["new"], CONF_REL))
+    check("第三次 install_callback 退出码 0", r3.returncode == 0, r3.stdout + r3.stderr)
+    check("配置目录也不存在时回落默认下载目录", "downloads" in conf3, conf3[:400])
+    check("回落路径也不在向导旧值上", "1000/Download" not in conf3, conf3[:400])
+    cleanup(sb)
+
+    # 用户在应用内用文件夹选择器把下载目录改到别处，更新时飞牛回放了一个「仍然存在」的
+    # 旧向导目录：不能把用户改过的目录冲回旧路径。
+    sb2 = new_sandbox(with_old=False)
+    old_wizard_dir = os.path.join(sb2["root"], "dl-old-wizard")
+    picked_dir = os.path.join(sb2["root"], "dl-picked")
+    os.makedirs(old_wizard_dir, exist_ok=True)
+    os.makedirs(picked_dir, exist_ok=True)
+    write(os.path.join(sb2["new"], CONF_REL), (
+        "[BitTorrent]\n"
+        "Session\\DefaultSavePath=%s\n" % posix(picked_dir) +
+        "[WebUI]\n"
+        "Username=admin\n"
+        "Password_PBKDF2=@ByteArray(deadbeef)\n"
+        "Port=8080\n"
+        "AlternativeUIEnabled=true\n"
+    ))
+    shutil.copy2(INSTALL_CALLBACK, os.path.join(sb2["cmddir"], "install_callback"))
+    for i in (1, 2):
+        r4 = run(sb2, program=os.path.join(sb2["cmddir"], "install_callback"),
+                 extra_env={"wizard_save_path": old_wizard_dir})
+        conf4 = read(os.path.join(sb2["new"], CONF_REL))
+        check("第%d次更新：旧向导目录仍存在也不覆盖应用内选定的目录" % i,
+              "dl-picked" in conf4 and "dl-old-wizard" not in conf4, conf4[:300])
+        check("第%d次 install_callback 退出码 0" % i, r4.returncode == 0, r4.stdout + r4.stderr)
+    cleanup(sb2)
+
+    # 全新安装：向导自定义目录不存在也不报错，回落默认目录并照常生成配置
+    sb3 = new_sandbox(with_old=False)
+    bin_dir = os.path.join(sb3["appdest"], "bin")
+    os.makedirs(bin_dir, exist_ok=True)
+    stub = os.path.join(bin_dir, "qbittorrent-gateway-amd64")
+    write(stub, "#!/bin/sh\ncat >/dev/null\nprintf 'pbkdf2-stub'\n")
+    os.chmod(stub, 0o755)
+    shutil.copy2(INSTALL_INIT, os.path.join(sb3["cmddir"], "install_init"))
+    shutil.copy2(INSTALL_CALLBACK, os.path.join(sb3["cmddir"], "install_callback"))
+    r5 = run(sb3, program=os.path.join(sb3["cmddir"], "install_init"),
+             extra_env={"wizard_save_path": missing, "wizard_ui_type": "vuetorrent"})
+    check("全新安装 install_init 不因目录不存在报错", r5.returncode == 0, r5.stdout + r5.stderr)
+    r6 = run(sb3, program=os.path.join(sb3["cmddir"], "install_callback"),
+             extra_env={"wizard_save_path": missing, "wizard_ui_type": "vuetorrent"})
+    conf5 = read(os.path.join(sb3["new"], CONF_REL))
+    check("全新安装 install_callback 退出码 0", r6.returncode == 0, r6.stdout + r6.stderr)
+    check("全新安装回落默认下载目录并写入配置",
+          "downloads" in conf5 and "1000/Download" not in conf5, conf5[:400])
+    cleanup(sb3)
+
+
+def scenario_default_config_share_dir():
+    print("[场景10c] 兜底默认配置的下载/临时目录不能写死 /vol1（多卷系统共享目录可能在别的卷）")
+    for name in ("main", "upgrade_callback"):
+        src = read(os.path.join(CMD_DIR, name))
+        check("%s 默认配置按 SHARE_DIR 生成下载目录" % name,
+              r"Session\DefaultSavePath=${SHARE_DIR}/downloads/" in src, name)
+        check("%s 默认配置按 SHARE_DIR 生成临时目录" % name,
+              r"Session\TempPath=${SHARE_DIR}/temp/" in src, name)
+        check("%s 不再写死 /vol1 路径" % name,
+              r"Session\DefaultSavePath=/vol1/" not in src and r"Session\TempPath=/vol1/" not in src, name)
+    # 整个 cmd/ 里唯一允许出现的 /vol1 是「TRIM_DATA_SHARE_PATHS 缺失/异常」时的 SHARE_DIR 兜底赋值
+    # （以及注释）；任何新增的写死卷号路径都会在这里被拦下。
+    bad = []
+    for name in sorted(os.listdir(CMD_DIR)):
+        path = os.path.join(CMD_DIR, name)
+        if not os.path.isfile(path):
+            continue
+        for no, line in enumerate(read(path).splitlines(), 1):
+            if "/vol1" not in line:
+                continue
+            if line.lstrip().startswith("#") or 'SHARE_DIR="/vol1/@appshare/qbittorrent"' in line:
+                continue
+            bad.append("%s:%d: %s" % (name, no, line.strip()))
+    check("cmd/ 里没有写死的 /vol1 路径", not bad, " | ".join(bad))
 
 
 def scenario_install_callback_fallback():
@@ -756,6 +884,8 @@ def main():
     scenario_realworld_fixes()
     scenario_install_init_chain()
     scenario_install_callback_save_path()
+    scenario_update_with_stale_wizard_save_path()
+    scenario_default_config_share_dir()
     scenario_install_callback_fallback()
     scenario_no_legacy_paths()
 

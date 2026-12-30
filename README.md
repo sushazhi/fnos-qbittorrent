@@ -95,13 +95,13 @@ VueTorrent 为默认WebUI，如需切换至原生WebUI请在应用设置中选�
 
 1. 打开 **应用中心** → 左下角 **手动安装**
 2. 选择对应架构的fpk文件：
-   - x86设备：`qBittorrent-VueTorrent-5.3.2-0-amd64.fpk`
-   - ARM设备：`qBittorrent-VueTorrent-5.3.2-0-arm64.fpk`
+   - x86设备：`qBittorrent-VueTorrent-5.3.2-1-amd64.fpk`
+   - ARM设备：`qBittorrent-VueTorrent-5.3.2-1-arm64.fpk`
 
 或命令行：
 
 ```bash
-appcenter-cli install-local qBittorrent-VueTorrent-5.3.2-0-arm64.fpk
+appcenter-cli install-local qBittorrent-VueTorrent-5.3.2-1-arm64.fpk
 ```
 
 ---
@@ -115,8 +115,8 @@ appcenter-cli install-local qBittorrent-VueTorrent-5.3.2-0-arm64.fpk
 python build.py
 
 # 指定版本与架构（版本形态 x.y.z-N：前三段是上游版本，N 是打包修订号）
-python build.py --version 5.3.2-0 --arch amd64
-python build.py --version 5.3.2-0 --arch arm64
+python build.py --version 5.3.2-1 --arch amd64
+python build.py --version 5.3.2-1 --arch arm64
 
 # 强制重新下载所有依赖
 python build.py --force
@@ -187,7 +187,7 @@ fnOS 按包标识区分应用，**新包对它来说是一个全新应用**，�
 | 下载文件 | `@appshare/qbittorrent` | 仍指向 `@appshare/qbittorrent` | **原地不动**（种子里记的是绝对路径，搬动会打断做种） |
 | 网关访问路径 | `/app/qbittorrent` | `/app/qBittorrent-VueTorrent` | 旧入口随旧包一起消失，桌面图标自动指向新路径 |
 
-> 📦 **版本号**：旧包名最后发布为 `v5.3.1-1`；新包从 `5.3.1-2` 起沿用同一上游版本线，当前版本为 `5.3.2-0`。tag `v5.3.1-1` 属于
+> 📦 **版本号**：旧包名最后发布为 `v5.3.1-1`；新包从 `5.3.1-2` 起沿用同一上游版本线，当前版本为 `5.3.2-1`。tag `v5.3.1-1` 属于
 > 旧包名的发布，同一个 tag 不能复用（Release 资产也还挂在那个 tag 上）；新包作为「新应用」
 > 首发，沿用同一上游版本线、只递增打包修订号，与仓库既有发版规则一致。安装包文件名也随之
 > 变成 `qBittorrent-VueTorrent-<版本>-<架构>.fpk`（fnOS 应用中心按包名匹配上传文件）。
@@ -663,7 +663,7 @@ qBittorrent WebUI API 有 100+ 端点，除上述专属工具外，`qb_api_reque
 - `-N` 只压得过同一版本线内的包，压不过已安装的同前缀四段版本（`5.3.1-99 < 5.3.1.1`）；历史上发布过四段的版本线，只能靠抬高前三段越过。
 - 不再使用四段 `x.y.z.N`：fnpack 1.3.x 会直接拒绝该形态，无法签名打包；`-N` 是 fnpack 原生接受的形态。
 - **产物名与发布资产名跟随 appname**：`<appname>-<版本>-<架构>.fpk`（当前即 `qBittorrent-VueTorrent-<版本>-<架构>.fpk`）。fnOS 应用中心按包名匹配上传的文件，`build.py` 与 CI 都从 `manifest` 的 appname 推导，**不要在任何一处写死包名**。
-- 发版前可在真机预检升级判定：`fnos-cli app install-fpk qBittorrent-VueTorrent-5.3.2-0-arm64.fpk --volume-id <id> --dry-run --yes`，确认输出里 `canUpgrade` 为 true。
+- 发版前可在真机预检升级判定：`fnos-cli app install-fpk qBittorrent-VueTorrent-5.3.2-1-arm64.fpk --volume-id <id> --dry-run --yes`，确认输出里 `canUpgrade` 为 true。
 - 应用更新统一通过 fnOS 应用中心发布和安装；GitHub Release 仅用于项目构建产物与版本说明。
 
 ---

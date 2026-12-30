@@ -39,8 +39,9 @@ fi
 QBT_LOCK_OWNER_TAG="upgrade_callback"
 
 # 备份在shares目录（多卷系统优先使用系统共享路径）
+# 只接受 fnOS 共享目录形态（/volN/@appshare/...），否则回落默认路径（与 install_* 一致）。
 SHARE_DIR="${TRIM_DATA_SHARE_PATHS%%:*}"
-if [ -z "$SHARE_DIR" ]; then
+if ! echo "$SHARE_DIR" | grep -qE '^/vol[0-9]+/@appshare/'; then
     SHARE_DIR="/vol1/@appshare/qbittorrent"
 fi
 BACKUP_DIR="${SHARE_DIR}/.data_backup"
@@ -178,8 +179,8 @@ else
         # 默认配置按 qBittorrent 5.x 的写法：[WebUI] 段 + 裸键（键名 WebUI/<Key>）
         cat > "$CONFIG_FILE" << EOF
 [BitTorrent]
-Session\DefaultSavePath=/vol1/@appshare/qbittorrent/downloads/
-Session\TempPath=/vol1/@appshare/qbittorrent/temp/
+Session\DefaultSavePath=${SHARE_DIR}/downloads/
+Session\TempPath=${SHARE_DIR}/temp/
 [Preferences]
 General\Locale=zh_CN
 [WebUI]
@@ -210,8 +211,8 @@ EOF
 
         cat > "$CONFIG_FILE" << EOF
 [BitTorrent]
-Session\DefaultSavePath=/vol1/@appshare/qbittorrent/downloads/
-Session\TempPath=/vol1/@appshare/qbittorrent/temp/
+Session\DefaultSavePath=${SHARE_DIR}/downloads/
+Session\TempPath=${SHARE_DIR}/temp/
 [Preferences]
 General\Locale=zh_CN
 [WebUI]
